@@ -133,6 +133,35 @@ impl Snapshot {
     {
         ScanBuilder::from_snapshot_with_db(db, self)
     }
+
+    /// Vectorized multi-prefix first-visible-row gather across `DynMem`, `ImmutableMemTable`s,
+    /// and `SST`s in a single pass without per-row `DynRow` / `DynCell` unboxing.
+    ///
+    /// For each sorted, mutually disjoint half-open `[lo, hi)` byte interval in `ranges`,
+    /// selects the lowest-`_pk` Tonbo-MVCC-visible live row at [`Self::read_timestamp`] that
+    /// satisfies `filter` (when provided), projects columns to `projection` (or current table
+    /// schema when `None`), and gathers all winning rows into one [`RecordBatch`].
+    pub async fn gather_first_per_prefix<FS, E>(
+        &self,
+        db: &crate::db::DB<FS, E>,
+        ranges: &[(Vec<u8>, Vec<u8>)],
+        filter: Option<&crate::query::Expr>,
+        projection: Option<arrow_schema::SchemaRef>,
+    ) -> Result<arrow_array::RecordBatch, crate::db::DBError>
+    where
+        FS: crate::manifest::ManifestFs<E>,
+        E: fusio::executor::Executor + fusio::executor::Timer + Clone + 'static,
+        <FS as fusio::fs::Fs>::File: fusio::durability::FileCommit,
+    {
+        crate::query::stream::vectorized::gather_first_per_prefix(
+            self,
+            db.inner_ref(),
+            ranges,
+            filter,
+            projection,
+        )
+        .await
+    }
 }
 
 /// In-memory staging buffer tracking mutations by primary key.

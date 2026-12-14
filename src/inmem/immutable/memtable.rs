@@ -21,6 +21,30 @@ pub(crate) struct ImmutableMemTable {
     index: BTreeMap<KeyTsViewRaw, ImmutableIndexEntry>,
     mvcc: MvccColumns,
     deletes: DeleteSidecar,
+    commit_ts_bounds: Option<(Timestamp, Timestamp)>,
+}
+
+fn compute_commit_ts_bounds(
+    mvcc: &MvccColumns,
+    deletes: &DeleteSidecar,
+) -> Option<(Timestamp, Timestamp)> {
+    let mut iter = mvcc
+        .commit_ts
+        .iter()
+        .chain(deletes.commit_ts.iter())
+        .copied();
+    let first = iter.next()?;
+    let mut min_ts = first;
+    let mut max_ts = first;
+    for ts in iter {
+        if ts < min_ts {
+            min_ts = ts;
+        }
+        if ts > max_ts {
+            max_ts = ts;
+        }
+    }
+    Some((min_ts, max_ts))
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -95,11 +119,13 @@ impl ImmutableMemTable {
         mvcc: MvccColumns,
         deletes: DeleteSidecar,
     ) -> Self {
+        let commit_ts_bounds = compute_commit_ts_bounds(&mvcc, &deletes);
         Self {
             storage,
             index,
             mvcc,
             deletes,
+            commit_ts_bounds,
         }
     }
 
@@ -122,6 +148,7 @@ impl ImmutableMemTable {
             index: self.index.clone(),
             mvcc: self.mvcc.clone(),
             deletes: self.deletes.clone(),
+            commit_ts_bounds: self.commit_ts_bounds,
         })
     }
 
@@ -162,19 +189,7 @@ impl ImmutableMemTable {
     }
 
     pub(crate) fn commit_ts_bounds(&self) -> Option<(Timestamp, Timestamp)> {
-        let mut iter = self.mvcc.commit_ts.iter();
-        let first = iter.next()?;
-        let mut min_ts = *first;
-        let mut max_ts = *first;
-        for ts in iter {
-            if *ts < min_ts {
-                min_ts = *ts;
-            }
-            if *ts > max_ts {
-                max_ts = *ts;
-            }
-        }
-        Some((min_ts, max_ts))
+        self.commit_ts_bounds
     }
 
     fn mvcc_row(&self, row: u32) -> (Timestamp, bool) {

@@ -668,28 +668,187 @@ where
         &mut self,
         batch: Vec<(WalCommand, Instant, oneshot::Sender<WalResult<WalAck>>)>,
     ) -> WalResult<HandleBatchOutcome> {
+        if batch.len() <= 1 {
+            let mut sync_performed = false;
+            let mut timer_directive = TimerDirective::None;
+            for (command, enqueued_at, ack_tx) in batch {
+                match self.handle_enqueue(command, enqueued_at).await {
+                    Ok(outcome) => {
+                        sync_performed |= outcome.sync_performed;
+                        timer_directive = outcome.timer_directive;
+                        let _ = ack_tx.send(Ok(outcome.ack));
+                    }
+                    Err(err) => {
+                        let _ = ack_tx.send(Err(err.clone()));
+                        return Err(err);
+                    }
+                }
+            }
+            self.persist_state_if_dirty().await?;
+            return Ok(HandleBatchOutcome {
+                sync_performed,
+                timer_directive,
+            });
+        }
+
+        struct StagedWalAck {
+            ack_tx: oneshot::Sender<WalResult<WalAck>>,
+            first_seq: u64,
+            last_seq: u64,
+            bytes_flushed: usize,
+            enqueued_at: Instant,
+        }
+
         let mut sync_performed = false;
-        let mut timer_directive = TimerDirective::None;
+        let mut staged_acks: Vec<StagedWalAck> = Vec::with_capacity(batch.len());
+        let mut total_bytes_written = 0usize;
+        let mut latest_commit_hint: Option<Timestamp> = None;
         let mut pending = batch.into_iter();
 
         while let Some((command, enqueued_at, ack_tx)) = pending.next() {
-            match self.handle_enqueue(command, enqueued_at).await {
-                Ok(outcome) => {
-                    sync_performed |= outcome.sync_performed;
-                    timer_directive = outcome.timer_directive;
-                    let _ = ack_tx.send(Ok(outcome.ack));
+            if self.cfg.segment_max_bytes > 0
+                && self.segment_bytes >= self.cfg.segment_max_bytes
+                && self.segment_bytes > 0
+            {
+                match self.rotate_active_segment().await {
+                    Ok(rot) => {
+                        sync_performed |= rot.sync_performed;
+                    }
+                    Err(err) => {
+                        for staged in staged_acks {
+                            let _ = staged.ack_tx.send(Err(err.clone()));
+                        }
+                        let _ = ack_tx.send(Err(err.clone()));
+                        for (_, _, pending_tx) in pending {
+                            let _ = pending_tx.send(Err(err.clone()));
+                        }
+                        return Err(err);
+                    }
                 }
-                Err(err) => {
+            }
+
+            let was_empty = self.segment_bytes == 0;
+            if let WalCommand::TxnCommit { commit_ts, .. } = &command {
+                latest_commit_hint = Some(match latest_commit_hint {
+                    Some(prev) => prev.max(*commit_ts),
+                    None => *commit_ts,
+                });
+            }
+
+            let mut frames = match encode_command(command) {
+                Ok(frames) if !frames.is_empty() => frames,
+                Ok(_) => {
+                    let err = WalError::Corrupt("wal payload produced no frames");
+                    for staged in staged_acks {
+                        let _ = staged.ack_tx.send(Err(err.clone()));
+                    }
                     let _ = ack_tx.send(Err(err.clone()));
                     for (_, _, pending_tx) in pending {
                         let _ = pending_tx.send(Err(err.clone()));
                     }
                     return Err(err);
                 }
+                Err(err) => {
+                    for staged in staged_acks {
+                        let _ = staged.ack_tx.send(Err(err.clone()));
+                    }
+                    let _ = ack_tx.send(Err(err.clone()));
+                    for (_, _, pending_tx) in pending {
+                        let _ = pending_tx.send(Err(err.clone()));
+                    }
+                    return Err(err);
+                }
+            };
+
+            let first_frame_seq = self.next_frame_seq;
+            let mut cmd_bytes = 0usize;
+            for frame in frames.drain(..) {
+                match self.write_frame(frame).await {
+                    Ok(n) => {
+                        cmd_bytes = cmd_bytes.saturating_add(n);
+                    }
+                    Err(err) => {
+                        for staged in staged_acks {
+                            let _ = staged.ack_tx.send(Err(err.clone()));
+                        }
+                        let _ = ack_tx.send(Err(err.clone()));
+                        for (_, _, pending_tx) in pending {
+                            let _ = pending_tx.send(Err(err.clone()));
+                        }
+                        return Err(err);
+                    }
+                }
             }
+            let last_frame_seq = self.current_frame_seq();
+
+            self.segment_bytes = self.segment_bytes.saturating_add(cmd_bytes);
+            self.bytes_since_sync = self.bytes_since_sync.saturating_add(cmd_bytes);
+            total_bytes_written = total_bytes_written.saturating_add(cmd_bytes);
+
+            if was_empty
+                && self.segment_bytes > 0
+                && let Some(max_age) = self.cfg.segment_max_age
+            {
+                let now = self.now();
+                self.segment_opened_at = now;
+                self.rotation_deadline = Some(now.checked_add(max_age).unwrap_or(now));
+            }
+
+            staged_acks.push(StagedWalAck {
+                ack_tx,
+                first_seq: first_frame_seq,
+                last_seq: last_frame_seq,
+                bytes_flushed: cmd_bytes,
+                enqueued_at,
+            });
         }
 
-        self.persist_state_if_dirty().await?;
+        let finish_res: WalResult<(RotationOutcome, SyncOutcome)> = async {
+            self.flush_if_needed(false).await?;
+            let rotation = self.maybe_rotate().await?;
+            let sync_outcome = self.maybe_sync().await?;
+            Ok((rotation, sync_outcome))
+        }
+        .await;
+
+        let (rotation, sync_outcome) = match finish_res {
+            Ok(pair) => pair,
+            Err(err) => {
+                for staged in staged_acks {
+                    let _ = staged.ack_tx.send(Err(err.clone()));
+                }
+                return Err(err);
+            }
+        };
+
+        if total_bytes_written > 0 {
+            self.record_bytes_written(total_bytes_written).await;
+        }
+        let durable_seq = self.current_frame_seq();
+        self.record_frame_progress(durable_seq, latest_commit_hint);
+
+        if let Err(err) = self.persist_state_if_dirty().await {
+            for staged in staged_acks {
+                let _ = staged.ack_tx.send(Err(err.clone()));
+            }
+            return Err(err);
+        }
+
+        sync_performed |= rotation.sync_performed || sync_outcome.performed;
+        let timer_directive = if rotation.performed {
+            TimerDirective::Cancel
+        } else {
+            sync_outcome.timer_directive
+        };
+
+        for staged in staged_acks {
+            let _ = staged.ack_tx.send(Ok(WalAck {
+                first_seq: staged.first_seq,
+                last_seq: staged.last_seq,
+                bytes_flushed: staged.bytes_flushed,
+                elapsed: staged.enqueued_at.elapsed(),
+            }));
+        }
 
         Ok(HandleBatchOutcome {
             sync_performed,

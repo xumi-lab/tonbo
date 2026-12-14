@@ -30,7 +30,7 @@ use crate::compaction::{CompactionHandle, MinorCompactor, metrics::CompactionBac
 mod builder;
 mod compaction;
 mod error;
-mod scan;
+pub(crate) mod scan;
 #[cfg(all(test, feature = "tokio"))]
 mod tests;
 mod wal;

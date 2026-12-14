@@ -48,16 +48,16 @@ bytes = "1"
 crc32c = "0.6"
 crossbeam-skiplist = "0.1"
 datafusion-common = "51.0.0"
-fusio = { version = "0.6.1", git = "https://github.com/tonbo-io/fusio", rev = "c33a96c8a124c17500924823658541ec1d4bbfb3", default-features = false, features = [
+fusio = { version = "0.6.1", git = "https://github.com/xumi-lab/fusio", rev = "24cd33c3c54341683d3f338cbf6e0229e3eb08a0", default-features = false, features = [
     "aws",
     "dyn",
     "executor",
     "fs",
 ] }
-fusio-manifest = { version = "0.6.1", git = "https://github.com/tonbo-io/fusio", rev = "c33a96c8a124c17500924823658541ec1d4bbfb3", package = "fusio-manifest", default-features = false, features = [
+fusio-manifest = { version = "0.6.1", git = "https://github.com/xumi-lab/fusio", rev = "24cd33c3c54341683d3f338cbf6e0229e3eb08a0", package = "fusio-manifest", default-features = false, features = [
     "std",
 ] }
-fusio-parquet = { version = "0.6.1", git = "https://github.com/tonbo-io/fusio", rev = "c33a96c8a124c17500924823658541ec1d4bbfb3", package = "fusio-parquet" }
+fusio-parquet = { version = "0.6.1", git = "https://github.com/xumi-lab/fusio", rev = "24cd33c3c54341683d3f338cbf6e0229e3eb08a0", package = "fusio-parquet" }
 futures = "0.3"
 lockable = "0.2"
 once_cell = "1"

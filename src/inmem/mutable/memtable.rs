@@ -4,18 +4,21 @@ use std::{
     ops::Bound,
     sync::{
         Arc, OnceLock,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     time::Duration,
     vec,
 };
 
-use arrow_array::{Array, RecordBatch, UInt64Array};
+use arrow_array::{
+    Array, BinaryArray, Int32Array, Int64Array, LargeBinaryArray, LargeStringArray, RecordBatch,
+    StringArray, UInt32Array, UInt64Array,
+};
 use arrow_schema::{ArrowError, SchemaRef};
-use arrow_select::concat::concat_batches;
+use arrow_select::interleave::interleave_record_batch;
 use crossbeam_skiplist::SkipMap;
 use parking_lot::{RwLock, RwLockReadGuard, RwLockUpgradableReadGuard};
-use typed_arrow_dyn::{DynProjection, DynRowRaw, DynSchema, DynViewError};
+use typed_arrow_dyn::{DynCell, DynProjection, DynRowRaw, DynSchema, DynViewError};
 
 use super::MutableMemTableMetrics;
 use crate::{
@@ -37,11 +40,16 @@ use crate::{
 struct BatchAttachment {
     storage: RecordBatch,
     commit_ts: UInt64Array,
+    published: AtomicBool,
 }
 
 impl BatchAttachment {
     fn new(storage: RecordBatch, commit_ts: UInt64Array) -> Self {
-        Self { storage, commit_ts }
+        Self {
+            storage,
+            commit_ts,
+            published: AtomicBool::new(false),
+        }
     }
 
     fn storage(&self) -> &RecordBatch {
@@ -50,6 +58,14 @@ impl BatchAttachment {
 
     fn commit_ts(&self, row: usize) -> Timestamp {
         Timestamp::new(self.commit_ts.value(row))
+    }
+
+    fn mark_published(&self) {
+        self.published.store(true, Ordering::Release);
+    }
+
+    fn is_published(&self) -> bool {
+        self.published.load(Ordering::Acquire)
     }
 
     #[cfg(test)]
@@ -62,11 +78,16 @@ impl BatchAttachment {
 struct DeleteAttachment {
     keys: RecordBatch,
     commit_ts: UInt64Array,
+    published: AtomicBool,
 }
 
 impl DeleteAttachment {
     fn new(keys: RecordBatch, commit_ts: UInt64Array) -> Self {
-        Self { keys, commit_ts }
+        Self {
+            keys,
+            commit_ts,
+            published: AtomicBool::new(false),
+        }
     }
 
     fn keys(&self) -> &RecordBatch {
@@ -75,6 +96,14 @@ impl DeleteAttachment {
 
     fn commit_ts(&self, row: usize) -> Timestamp {
         Timestamp::new(self.commit_ts.value(row))
+    }
+
+    fn mark_published(&self) {
+        self.published.store(true, Ordering::Release);
+    }
+
+    fn is_published(&self) -> bool {
+        self.published.load(Ordering::Acquire)
     }
 }
 
@@ -105,6 +134,123 @@ impl BatchRowLoc {
 /// Default capacity for batch slots when not specified.
 pub const DEFAULT_BATCH_CAPACITY: usize = 1024;
 
+fn extract_fast_single_col_keys(
+    extractor: &dyn KeyProjection,
+    batch: &RecordBatch,
+) -> Option<Result<Vec<(KeyOwned, usize)>, KeyExtractError>> {
+    let indices = extractor.key_indices();
+    if indices.len() != 1 {
+        return None;
+    }
+    if let Err(e) = extractor.validate_schema(&batch.schema()) {
+        return Some(Err(e));
+    }
+    let col_idx = indices[0];
+    if col_idx >= batch.num_columns() {
+        return Some(Err(KeyExtractError::ColumnOutOfBounds(
+            col_idx,
+            batch.num_columns(),
+        )));
+    }
+    let col = batch.column(col_idx);
+    if col.null_count() > 0 {
+        return None;
+    }
+    let n = batch.num_rows();
+    let fields = extractor.key_schema().fields().clone();
+
+    if let Some(arr) = col.as_any().downcast_ref::<BinaryArray>() {
+        let mut out = Vec::with_capacity(n);
+        for r in 0..n {
+            let b = arr.value(r);
+            out.push((
+                KeyOwned::from_single_cell_with_fields(fields.clone(), DynCell::Bin(b.to_vec())),
+                b.len(),
+            ));
+        }
+        return Some(Ok(out));
+    }
+    if let Some(arr) = col.as_any().downcast_ref::<LargeBinaryArray>() {
+        let mut out = Vec::with_capacity(n);
+        for r in 0..n {
+            let b = arr.value(r);
+            out.push((
+                KeyOwned::from_single_cell_with_fields(fields.clone(), DynCell::Bin(b.to_vec())),
+                b.len(),
+            ));
+        }
+        return Some(Ok(out));
+    }
+    if let Some(arr) = col.as_any().downcast_ref::<StringArray>() {
+        let mut out = Vec::with_capacity(n);
+        for r in 0..n {
+            let s = arr.value(r);
+            out.push((
+                KeyOwned::from_single_cell_with_fields(fields.clone(), DynCell::Str(s.to_owned())),
+                s.len(),
+            ));
+        }
+        return Some(Ok(out));
+    }
+    if let Some(arr) = col.as_any().downcast_ref::<LargeStringArray>() {
+        let mut out = Vec::with_capacity(n);
+        for r in 0..n {
+            let s = arr.value(r);
+            out.push((
+                KeyOwned::from_single_cell_with_fields(fields.clone(), DynCell::Str(s.to_owned())),
+                s.len(),
+            ));
+        }
+        return Some(Ok(out));
+    }
+    if let Some(arr) = col.as_any().downcast_ref::<Int64Array>() {
+        let vals = arr.values();
+        let mut out = Vec::with_capacity(n);
+        for &v in vals.iter().take(n) {
+            out.push((
+                KeyOwned::from_single_cell_with_fields(fields.clone(), DynCell::I64(v)),
+                0,
+            ));
+        }
+        return Some(Ok(out));
+    }
+    if let Some(arr) = col.as_any().downcast_ref::<UInt64Array>() {
+        let vals = arr.values();
+        let mut out = Vec::with_capacity(n);
+        for &v in vals.iter().take(n) {
+            out.push((
+                KeyOwned::from_single_cell_with_fields(fields.clone(), DynCell::U64(v)),
+                0,
+            ));
+        }
+        return Some(Ok(out));
+    }
+    if let Some(arr) = col.as_any().downcast_ref::<Int32Array>() {
+        let vals = arr.values();
+        let mut out = Vec::with_capacity(n);
+        for &v in vals.iter().take(n) {
+            out.push((
+                KeyOwned::from_single_cell_with_fields(fields.clone(), DynCell::I32(v)),
+                0,
+            ));
+        }
+        return Some(Ok(out));
+    }
+    if let Some(arr) = col.as_any().downcast_ref::<UInt32Array>() {
+        let vals = arr.values();
+        let mut out = Vec::with_capacity(n);
+        for &v in vals.iter().take(n) {
+            out.push((
+                KeyOwned::from_single_cell_with_fields(fields.clone(), DynCell::U32(v)),
+                0,
+            ));
+        }
+        return Some(Ok(out));
+    }
+
+    None
+}
+
 /// Mutable state that lives behind the RwLock.
 pub(crate) struct DynMemInner {
     /// MVCC index keyed by `(key, commit_ts)` (timestamp descending per key).
@@ -119,6 +265,9 @@ pub(crate) struct DynMemInner {
     /// Atomic cursor for reserving the next available delete slot.
     delete_cursor: AtomicUsize,
     metrics: MutableMemTableMetrics,
+    min_commit_ts: AtomicU64,
+    max_commit_ts: AtomicU64,
+    has_commit_ts: AtomicBool,
 }
 
 impl DynMemInner {
@@ -134,7 +283,24 @@ impl DynMemInner {
             delete_slots: delete_slots.into_boxed_slice(),
             delete_cursor: AtomicUsize::new(0),
             metrics: MutableMemTableMetrics::new(32),
+            min_commit_ts: AtomicU64::new(u64::MAX),
+            max_commit_ts: AtomicU64::new(0),
+            has_commit_ts: AtomicBool::new(false),
         }
+    }
+
+    #[inline]
+    fn record_commit_ts(&self, ts: Timestamp) {
+        let raw = ts.get();
+        self.min_commit_ts.fetch_min(raw, Ordering::AcqRel);
+        self.max_commit_ts.fetch_max(raw, Ordering::AcqRel);
+        self.has_commit_ts.store(true, Ordering::Release);
+    }
+
+    fn reset_commit_ts_bounds(&self) {
+        self.has_commit_ts.store(false, Ordering::Release);
+        self.min_commit_ts.store(u64::MAX, Ordering::Release);
+        self.max_commit_ts.store(0, Ordering::Release);
     }
 
     /// Attempt to insert a batch. Returns `Err(())` if capacity exhausted.
@@ -154,38 +320,66 @@ impl DynMemInner {
 
         // Write to our exclusively reserved slot using OnceLock.
         // This is guaranteed to succeed since we own this slot index.
-        self.batch_slots[batch_id]
+        if self.batch_slots[batch_id]
             .set(BatchAttachment::new(
                 batch.clone(),
                 commit_ts_column.clone(),
             ))
-            .expect("batch slot already initialized - invariant violated");
+            .is_err()
+        {
+            return Ok(Err(KeyExtractError::Arrow(ArrowError::ComputeError(
+                "batch slot already initialized".to_string(),
+            ))));
+        }
 
-        let row_indices: Vec<usize> = (0..batch.num_rows()).collect();
-        let key_rows = match extractor.project_view(&batch, &row_indices) {
-            Ok(rows) => rows,
-            Err(e) => return Ok(Err(e)),
+        let max_ts_before = self
+            .has_commit_ts
+            .load(Ordering::Acquire)
+            .then(|| self.max_commit_ts.load(Ordering::Acquire));
+
+        let owned_keys = match extract_fast_single_col_keys(extractor, &batch) {
+            Some(Ok(keys)) => keys,
+            Some(Err(e)) => return Ok(Err(e)),
+            None => {
+                let row_indices: Vec<usize> = (0..batch.num_rows()).collect();
+                let key_rows = match extractor.project_view(&batch, &row_indices) {
+                    Ok(rows) => rows,
+                    Err(e) => return Ok(Err(e)),
+                };
+                key_rows
+                    .into_iter()
+                    .map(|kr| {
+                        let hs = kr.heap_size();
+                        (kr.to_owned(), hs)
+                    })
+                    .collect()
+            }
         };
 
-        for (row_idx, key_row) in key_rows.into_iter().enumerate() {
-            let key_size = key_row.heap_size();
-            let key_owned = key_row.to_owned();
-            let has_existing = self
-                .index
-                .range(
-                    KeyTsOwned::new(key_owned.clone(), Timestamp::MAX)
-                        ..=KeyTsOwned::new(key_owned.clone(), Timestamp::MIN),
-                )
-                .next()
-                .is_some();
-            self.metrics.record_write(has_existing, key_size);
+        let ts_values = commit_ts_column.values();
+        for (row_idx, (key_owned, key_size)) in owned_keys.into_iter().enumerate() {
+            let raw_ts = ts_values[row_idx];
+            let commit_ts = Timestamp::new(raw_ts);
+            self.record_commit_ts(commit_ts);
 
-            let commit_ts = Timestamp::new(commit_ts_column.value(row_idx));
-            let composite = KeyTsOwned::new(key_owned.clone(), commit_ts);
-            self.index.insert(
-                composite,
+            let len_before = self.index.len();
+            let entry = self.index.insert(
+                KeyTsOwned::new(key_owned, commit_ts),
                 DynMutation::Upsert(BatchRowLoc::new(batch_id, row_idx)),
             );
+            let check_prev = max_ts_before.is_some_and(|max_ts| raw_ts < max_ts);
+            let has_existing = self.index.len() == len_before
+                || entry
+                    .next()
+                    .is_some_and(|e| e.key().key() == entry.key().key())
+                || (check_prev
+                    && entry
+                        .prev()
+                        .is_some_and(|e| e.key().key() == entry.key().key()));
+            self.metrics.record_write(has_existing, key_size);
+        }
+        if let Some(att) = self.batch_slots[batch_id].get() {
+            att.mark_published();
         }
         Ok(Ok(()))
     }
@@ -245,10 +439,28 @@ impl DynMemInner {
             return Err(()); // Capacity exhausted
         }
 
-        let row_indices: Vec<usize> = (0..batch.num_rows()).collect();
-        let key_rows = match delete_projection.project_view(&batch, &row_indices) {
-            Ok(rows) => rows,
-            Err(e) => return Ok(Err(e)),
+        let max_ts_before = self
+            .has_commit_ts
+            .load(Ordering::Acquire)
+            .then(|| self.max_commit_ts.load(Ordering::Acquire));
+
+        let owned_keys = match extract_fast_single_col_keys(delete_projection, &batch) {
+            Some(Ok(keys)) => keys,
+            Some(Err(e)) => return Ok(Err(e)),
+            None => {
+                let row_indices: Vec<usize> = (0..batch.num_rows()).collect();
+                let key_rows = match delete_projection.project_view(&batch, &row_indices) {
+                    Ok(rows) => rows,
+                    Err(e) => return Ok(Err(e)),
+                };
+                key_rows
+                    .into_iter()
+                    .map(|kr| {
+                        let hs = kr.heap_size();
+                        (kr.to_owned(), hs)
+                    })
+                    .collect()
+            }
         };
         let key_schema = delete_projection.key_schema();
         let key_columns = (0..batch.num_columns())
@@ -262,29 +474,36 @@ impl DynMemInner {
         let attachment = DeleteAttachment::new(key_batch, commit_array.clone());
 
         // Write once via OnceLock (no concurrent writes to same slot).
-        self.delete_slots[slot_idx]
-            .set(attachment)
-            .expect("delete slot already initialized");
+        if self.delete_slots[slot_idx].set(attachment).is_err() {
+            return Ok(Err(KeyExtractError::Arrow(ArrowError::ComputeError(
+                "delete slot already initialized".to_string(),
+            ))));
+        }
 
-        for (row_idx, key_row) in key_rows.into_iter().enumerate() {
-            let key_size = key_row.heap_size();
-            let key_owned = key_row.to_owned();
-            let has_existing = self
-                .index
-                .range(
-                    KeyTsOwned::new(key_owned.clone(), Timestamp::MAX)
-                        ..=KeyTsOwned::new(key_owned.clone(), Timestamp::MIN),
-                )
-                .next()
-                .is_some();
-            self.metrics.record_write(has_existing, key_size);
+        let ts_values = commit_array.values();
+        for (row_idx, (key_owned, key_size)) in owned_keys.into_iter().enumerate() {
+            let raw_ts = ts_values[row_idx];
+            let commit_ts = Timestamp::new(raw_ts);
+            self.record_commit_ts(commit_ts);
 
-            let commit_ts = Timestamp::new(commit_array.value(row_idx));
-            let composite = KeyTsOwned::new(key_owned.clone(), commit_ts);
-            self.index.insert(
-                composite,
+            let len_before = self.index.len();
+            let entry = self.index.insert(
+                KeyTsOwned::new(key_owned, commit_ts),
                 DynMutation::Delete(DeleteRowLoc::new(slot_idx, row_idx)),
             );
+            let check_prev = max_ts_before.is_some_and(|max_ts| raw_ts < max_ts);
+            let has_existing = self.index.len() == len_before
+                || entry
+                    .next()
+                    .is_some_and(|e| e.key().key() == entry.key().key())
+                || (check_prev
+                    && entry
+                        .prev()
+                        .is_some_and(|e| e.key().key() == entry.key().key()));
+            self.metrics.record_write(has_existing, key_size);
+        }
+        if let Some(att) = self.delete_slots[slot_idx].get() {
+            att.mark_published();
         }
         Ok(Ok(()))
     }
@@ -299,47 +518,54 @@ impl DynMemInner {
             return Ok(None);
         }
 
-        let pop_single_batch = |batches: &mut Vec<RecordBatch>, label: &str| {
-            batches.pop().ok_or_else(|| {
-                KeyExtractError::Arrow(ArrowError::ComputeError(format!(
-                    "{label} unexpectedly empty while sealing mutable memtable"
-                )))
-            })
-        };
-
         // Take ownership of the index. SkipMap iteration is already sorted by
         // KeyTsOwned's Ord impl: (key ascending, timestamp descending).
-        // No additional sorting is needed.
         let index = std::mem::replace(&mut self.index, SkipMap::new());
         let entry_count = index.len();
 
-        // Pre-allocate vectors with known capacity to avoid reallocations.
-        let mut slices = Vec::with_capacity(entry_count);
+        let mut adapted_upsert_slots: Vec<Option<usize>> = vec![None; self.batch_slots.len()];
+        let mut adapted_upsert_batches: Vec<RecordBatch> = Vec::new();
+        let mut upsert_indices: Vec<(usize, usize)> = Vec::with_capacity(entry_count);
+
+        let mut dense_delete_slots: Vec<Option<usize>> = vec![None; self.delete_slots.len()];
+        let mut dense_delete_batches: Vec<RecordBatch> = Vec::new();
+        let mut delete_indices: Vec<(usize, usize)> = Vec::new();
+
         let mut commit_ts = Vec::with_capacity(entry_count);
         let mut tombstone = Vec::with_capacity(entry_count);
-        let mut delete_slices = Vec::new();
         let mut delete_commit_ts = Vec::new();
 
-        // Track entry kinds for second pass (building composite index).
-        // We store only what's needed: timestamp and whether it's an upsert or delete.
         enum EntryKind {
             Upsert,
             Delete,
         }
         let mut entry_metadata: Vec<(Timestamp, EntryKind)> = Vec::with_capacity(entry_count);
 
-        // Single pass: extract row slices and collect metadata.
-        // SkipMap iterates in sorted order (key asc, ts desc) - no sort needed.
         for (view, mutation) in index.into_iter() {
             let ts = view.timestamp();
             match mutation {
                 DynMutation::Upsert(loc) => {
-                    let attachment = self.batch_slots[loc.batch_idx]
-                        .get()
-                        .expect("batch slot must be initialized for indexed entry");
-                    let batch = attachment.storage();
-                    let row_batch = batch.slice(loc.row_idx, 1);
-                    slices.push(row_batch);
+                    let attachment = self
+                        .batch_slots
+                        .get(loc.batch_idx)
+                        .and_then(OnceLock::get)
+                        .ok_or_else(|| {
+                            KeyExtractError::Arrow(ArrowError::ComputeError(
+                                "batch slot must be initialized for indexed entry".to_string(),
+                            ))
+                        })?;
+                    let dense_idx = match adapted_upsert_slots[loc.batch_idx] {
+                        Some(idx) => idx,
+                        None => {
+                            let adapted =
+                                adapt_record_batch_to_schema(attachment.storage(), schema)?;
+                            let idx = adapted_upsert_batches.len();
+                            adapted_upsert_batches.push(adapted);
+                            adapted_upsert_slots[loc.batch_idx] = Some(idx);
+                            idx
+                        }
+                    };
+                    upsert_indices.push((dense_idx, loc.row_idx));
                     let attachment_commit = attachment.commit_ts(loc.row_idx);
                     debug_assert_eq!(attachment_commit, ts);
                     commit_ts.push(attachment_commit);
@@ -347,11 +573,25 @@ impl DynMemInner {
                     entry_metadata.push((ts, EntryKind::Upsert));
                 }
                 DynMutation::Delete(loc) => {
-                    let attachment = self.delete_slots[loc.batch_idx]
-                        .get()
-                        .expect("delete slot must be initialized for indexed entry");
-                    let row_batch = attachment.keys().slice(loc.row_idx, 1);
-                    delete_slices.push(row_batch);
+                    let attachment = self
+                        .delete_slots
+                        .get(loc.batch_idx)
+                        .and_then(OnceLock::get)
+                        .ok_or_else(|| {
+                            KeyExtractError::Arrow(ArrowError::ComputeError(
+                                "delete slot must be initialized for indexed entry".to_string(),
+                            ))
+                        })?;
+                    let dense_idx = match dense_delete_slots[loc.batch_idx] {
+                        Some(idx) => idx,
+                        None => {
+                            let idx = dense_delete_batches.len();
+                            dense_delete_batches.push(attachment.keys().clone());
+                            dense_delete_slots[loc.batch_idx] = Some(idx);
+                            idx
+                        }
+                    };
+                    delete_indices.push((dense_idx, loc.row_idx));
                     let attachment_commit = attachment.commit_ts(loc.row_idx);
                     debug_assert_eq!(attachment_commit, ts);
                     delete_commit_ts.push(attachment_commit);
@@ -375,25 +615,24 @@ impl DynMemInner {
         self.delete_cursor.store(0, Ordering::SeqCst);
 
         self.metrics.reset_counters();
+        self.reset_commit_ts_bounds();
 
-        let batch = if slices.is_empty() {
+        let batch = if upsert_indices.is_empty() {
             RecordBatch::new_empty(schema.clone())
-        } else if slices.len() == 1 {
-            pop_single_batch(&mut slices, "upsert slices")?
         } else {
-            concat_batches(schema, &slices)?
+            let batch_refs: Vec<&RecordBatch> = adapted_upsert_batches.iter().collect();
+            interleave_record_batch(&batch_refs, &upsert_indices)?
         };
         let (batch, mvcc) = bundle_mvcc_sidecar(batch, commit_ts, tombstone)?;
         let row_indices: Vec<usize> = (0..batch.num_rows()).collect();
         let upsert_key_rows = extractor.project_view(&batch, &row_indices)?;
 
         let key_schema = extractor.key_schema();
-        let delete_batch = if delete_slices.is_empty() {
+        let delete_batch = if delete_indices.is_empty() {
             RecordBatch::new_empty(key_schema.clone())
-        } else if delete_slices.len() == 1 {
-            pop_single_batch(&mut delete_slices, "delete slices")?
         } else {
-            concat_batches(&key_schema, &delete_slices)?
+            let delete_refs: Vec<&RecordBatch> = dense_delete_batches.iter().collect();
+            interleave_record_batch(&delete_refs, &delete_indices)?
         };
         let delete_sidecar = DeleteSidecar::new(delete_batch, delete_commit_ts);
         let delete_key_rows = if delete_sidecar.is_empty() {
@@ -414,18 +653,26 @@ impl DynMemInner {
         for (commit, kind) in entry_metadata.into_iter() {
             match kind {
                 EntryKind::Upsert => {
+                    let row_usize = upsert_row as usize;
                     let key_row = upsert_key_rows
-                        .get(upsert_row as usize)
-                        .expect("upsert key row")
+                        .get(row_usize)
+                        .ok_or(KeyExtractError::RowOutOfBounds(
+                            row_usize,
+                            upsert_key_rows.len(),
+                        ))?
                         .clone();
                     let key_view = KeyTsViewRaw::new(key_row, commit);
                     composite_index.insert(key_view, ImmutableIndexEntry::Row(upsert_row));
                     upsert_row += 1;
                 }
                 EntryKind::Delete => {
+                    let row_usize = delete_row as usize;
                     let key_row = delete_key_rows
-                        .get(delete_row as usize)
-                        .expect("delete key row")
+                        .get(row_usize)
+                        .ok_or(KeyExtractError::RowOutOfBounds(
+                            row_usize,
+                            delete_key_rows.len(),
+                        ))?
                         .clone();
                     let key_view = KeyTsViewRaw::new(key_row, commit);
                     composite_index.insert(key_view, ImmutableIndexEntry::Delete);
@@ -540,19 +787,11 @@ impl DynMemInner {
     }
 
     pub(crate) fn commit_ts_bounds(&self) -> Option<(Timestamp, Timestamp)> {
-        let mut iter = self.index.iter();
-        let first = iter.next()?;
-        let mut min_ts = first.key().timestamp();
-        let mut max_ts = min_ts;
-        for entry in iter {
-            let ts = entry.key().timestamp();
-            if ts < min_ts {
-                min_ts = ts;
-            }
-            if ts > max_ts {
-                max_ts = ts;
-            }
+        if !self.has_commit_ts.load(Ordering::Acquire) {
+            return None;
         }
+        let min_ts = Timestamp::new(self.min_commit_ts.load(Ordering::Acquire));
+        let max_ts = Timestamp::new(self.max_commit_ts.load(Ordering::Acquire));
         Some((min_ts, max_ts))
     }
 
@@ -805,6 +1044,52 @@ impl DynMem {
         &self.delete_projection
     }
 
+    /// Snapshot populated `RecordBatch` and `UInt64Array` handles for vectorized scan execution.
+    ///
+    /// Returns `None` if a concurrent writer has reserved a batch/delete slot that has not yet
+    /// finished publishing all of its entries into `SkipMap`.
+    pub(crate) fn try_snapshot_vectorized(&self) -> Option<DynMemVectorSnapshot> {
+        let guard = self.inner.read();
+        let batch_limit = guard
+            .batch_cursor
+            .load(Ordering::Acquire)
+            .min(guard.batch_slots.len());
+        let delete_limit = guard
+            .delete_cursor
+            .load(Ordering::Acquire)
+            .min(guard.delete_slots.len());
+
+        let mut batches = Vec::with_capacity(batch_limit);
+        let mut total_batch_rows = 0usize;
+        for slot in &guard.batch_slots[..batch_limit] {
+            let att = slot.get()?;
+            if !att.is_published() {
+                return None;
+            }
+            total_batch_rows += att.storage.num_rows();
+            batches.push((att.storage.clone(), att.commit_ts.clone()));
+        }
+
+        let mut deletes = Vec::with_capacity(delete_limit);
+        for slot in &guard.delete_slots[..delete_limit] {
+            let att = slot.get()?;
+            if !att.is_published() {
+                return None;
+            }
+            deletes.push((att.keys.clone(), att.commit_ts.clone()));
+        }
+
+        let metrics = guard.metrics.snapshot();
+        let index_len = guard.index.len();
+        Some(DynMemVectorSnapshot {
+            batches,
+            deletes,
+            replaces: metrics.replaces,
+            index_len,
+            total_batch_rows,
+        })
+    }
+
     /// Consume the memtable and return any batches that were still pinned.
     ///
     /// This keeps the borrowed key views sound by dropping the pinned owners at
@@ -859,6 +1144,94 @@ impl<'a> DynMemReadGuard<'a> {
     ) -> Result<DynRowScan<'_>, KeyExtractError> {
         self.guard
             .scan_visible_in_range(&self.schema, projection_schema, read_ts, start, end)
+    }
+
+    /// Borrow a raw batch slot directly while holding the read guard.
+    pub(crate) fn batch_storage(&self, batch_idx: usize) -> Option<&RecordBatch> {
+        self.guard
+            .batch_slots
+            .get(batch_idx)
+            .and_then(OnceLock::get)
+            .map(BatchAttachment::storage)
+    }
+
+    /// Iterate MVCC-visible entries for a half-open `[lo, hi)` binary key interval in ascending
+    /// key order without constructing `DynRow` views.
+    pub(crate) fn range_binary_visible<'b>(
+        &'b self,
+        lo: &[u8],
+        hi: &[u8],
+        read_ts: Timestamp,
+    ) -> DynMemBinaryRangeIter<'b> {
+        let lower = Bound::Included(KeyTsOwned::new(KeyOwned::from(lo), Timestamp::MAX));
+        let upper = Bound::Excluded(KeyTsOwned::new(KeyOwned::from(hi), Timestamp::MAX));
+        DynMemBinaryRangeIter {
+            range: self.guard.index.range((lower, upper)),
+            read_ts,
+            current_key: None,
+            emitted_for_key: false,
+        }
+    }
+}
+
+pub(crate) struct DynMemVectorSnapshot {
+    pub(crate) batches: Vec<(RecordBatch, UInt64Array)>,
+    pub(crate) deletes: Vec<(RecordBatch, UInt64Array)>,
+    pub(crate) replaces: u64,
+    pub(crate) index_len: usize,
+    pub(crate) total_batch_rows: usize,
+}
+
+pub(crate) struct DynMemBinaryVisibleItem {
+    pub(crate) key: KeyOwned,
+    pub(crate) commit_ts: Timestamp,
+    /// `Some((batch_idx, row_idx))` for live upsert, `None` for delete tombstone.
+    pub(crate) row_loc: Option<(usize, usize)>,
+}
+
+pub(crate) struct DynMemBinaryRangeIter<'t> {
+    range: DynRowRange<'t>,
+    read_ts: Timestamp,
+    current_key: Option<KeyOwned>,
+    emitted_for_key: bool,
+}
+
+impl<'t> Iterator for DynMemBinaryRangeIter<'t> {
+    type Item = DynMemBinaryVisibleItem;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        for entry in self.range.by_ref() {
+            let composite = entry.key();
+            if self
+                .current_key
+                .as_ref()
+                .is_some_and(|existing| existing == composite.key())
+            {
+                if self.emitted_for_key {
+                    continue;
+                }
+            } else {
+                self.current_key = Some(composite.key().clone());
+                self.emitted_for_key = false;
+            }
+
+            let ts = composite.timestamp();
+            if ts > self.read_ts {
+                continue;
+            }
+
+            self.emitted_for_key = true;
+            let row_loc = match entry.value() {
+                DynMutation::Upsert(loc) => Some((loc.batch_idx, loc.row_idx)),
+                DynMutation::Delete(_) => None,
+            };
+            return Some(DynMemBinaryVisibleItem {
+                key: composite.key().clone(),
+                commit_ts: ts,
+                row_loc,
+            });
+        }
+        None
     }
 }
 
@@ -1293,5 +1666,210 @@ mod tests {
             .filter_map(|e| e.into_row())
             .collect();
         assert_eq!(results2.len(), 1);
+    }
+
+    #[test]
+    fn commit_ts_bounds_tracks_inserts_deletes_and_seal_in_o1() {
+        let schema = std::sync::Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Utf8, false),
+            Field::new("v", DataType::Int32, false),
+        ]));
+        let m = make_test_mem(schema.clone());
+        assert_eq!(m.commit_ts_bounds(), None);
+
+        let batch1 = build_batch(
+            schema.clone(),
+            vec![DynRow(vec![
+                Some(DynCell::Str("a".into())),
+                Some(DynCell::I32(1)),
+            ])],
+        )
+        .expect("batch1");
+        m.insert_batch(batch1, Timestamp::new(50)).expect("insert1");
+        assert_eq!(
+            m.commit_ts_bounds(),
+            Some((Timestamp::new(50), Timestamp::new(50)))
+        );
+
+        let batch2 = build_batch(
+            schema.clone(),
+            vec![DynRow(vec![
+                Some(DynCell::Str("b".into())),
+                Some(DynCell::I32(2)),
+            ])],
+        )
+        .expect("batch2");
+        m.insert_batch(batch2, Timestamp::new(20)).expect("insert2");
+        assert_eq!(
+            m.commit_ts_bounds(),
+            Some((Timestamp::new(20), Timestamp::new(50)))
+        );
+
+        let del_schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Utf8, false),
+            Field::new(MVCC_COMMIT_COL, DataType::UInt64, false),
+        ]));
+        let del_batch = RecordBatch::try_new(
+            del_schema,
+            vec![
+                Arc::new(arrow_array::StringArray::from(vec!["a"])),
+                Arc::new(UInt64Array::from(vec![90_u64])),
+            ],
+        )
+        .expect("del batch");
+        m.insert_delete_batch(del_batch).expect("insert delete");
+        assert_eq!(
+            m.commit_ts_bounds(),
+            Some((Timestamp::new(20), Timestamp::new(90)))
+        );
+
+        let immutable = m
+            .seal_now()
+            .expect("seal_now ok")
+            .expect("sealed segment exists");
+        assert_eq!(
+            immutable.commit_ts_bounds(),
+            Some((Timestamp::new(20), Timestamp::new(90)))
+        );
+        assert_eq!(m.commit_ts_bounds(), None);
+
+        // Delete-only segment preserves delete commit_ts bounds in ImmutableMemTable.
+        let del_only_schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Utf8, false),
+            Field::new(MVCC_COMMIT_COL, DataType::UInt64, false),
+        ]));
+        let del_only_batch = RecordBatch::try_new(
+            del_only_schema,
+            vec![
+                Arc::new(arrow_array::StringArray::from(vec!["c"])),
+                Arc::new(UInt64Array::from(vec![123_u64])),
+            ],
+        )
+        .expect("del only");
+        m.insert_delete_batch(del_only_batch).expect("del only");
+        assert_eq!(
+            m.commit_ts_bounds(),
+            Some((Timestamp::new(123), Timestamp::new(123)))
+        );
+        let del_immutable = m
+            .seal_now()
+            .expect("seal del only")
+            .expect("del immutable exists");
+        assert_eq!(
+            del_immutable.commit_ts_bounds(),
+            Some((Timestamp::new(123), Timestamp::new(123)))
+        );
+    }
+
+    #[test]
+    fn try_insert_batch_tracks_replaces_and_interleave_seal_backfills_evolved_columns() {
+        let base_schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Utf8, false),
+            Field::new("v", DataType::Int64, false),
+        ]));
+        let mem = make_test_mem(base_schema.clone());
+
+        let batch1 = RecordBatch::try_new(
+            base_schema.clone(),
+            vec![
+                Arc::new(arrow_array::StringArray::from(vec!["k2", "k1"])),
+                Arc::new(arrow_array::Int64Array::from(vec![20_i64, 10])),
+            ],
+        )
+        .expect("batch1");
+        mem.insert_batch(batch1, Timestamp::new(10))
+            .expect("insert batch1");
+
+        let stats_after_first = mem.build_stats(None);
+        assert_eq!(stats_after_first.inserts, 2);
+        assert_eq!(stats_after_first.replaces, 0);
+        assert_eq!(stats_after_first.entries, 2);
+
+        // Evolve schema with a new nullable column before inserting second batch.
+        let evolved_schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Utf8, false),
+            Field::new("v", DataType::Int64, false),
+            Field::new("tag", DataType::Utf8, true),
+        ]));
+        mem.evolve_schema(evolved_schema.clone())
+            .expect("evolve schema");
+
+        // Update k1 (replace) + insert k3 (new).
+        let batch2 = RecordBatch::try_new(
+            evolved_schema,
+            vec![
+                Arc::new(arrow_array::StringArray::from(vec!["k1", "k3"])),
+                Arc::new(arrow_array::Int64Array::from(vec![100_i64, 30])),
+                Arc::new(arrow_array::StringArray::from(vec![
+                    Some("updated"),
+                    Some("fresh"),
+                ])),
+            ],
+        )
+        .expect("batch2");
+        mem.insert_batch(batch2, Timestamp::new(20))
+            .expect("insert batch2");
+
+        // Delete k2 (replace on existing key).
+        let del_schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Utf8, false),
+            Field::new(MVCC_COMMIT_COL, DataType::UInt64, false),
+        ]));
+        let del_batch = RecordBatch::try_new(
+            del_schema,
+            vec![
+                Arc::new(arrow_array::StringArray::from(vec!["k2"])),
+                Arc::new(UInt64Array::from(vec![30_u64])),
+            ],
+        )
+        .expect("del batch");
+        mem.insert_delete_batch(del_batch)
+            .expect("insert delete batch");
+
+        let stats_before_seal = mem.build_stats(None);
+        assert_eq!(stats_before_seal.inserts, 5);
+        assert_eq!(stats_before_seal.replaces, 2);
+        assert_eq!(stats_before_seal.entries, 3);
+
+        let sealed = mem.seal_now().expect("seal ok").expect("sealed immutable");
+        // Upserts in sealed storage are ordered (k1@20, k1@10, k2@10, k3@20) = 4 upsert rows,
+        // plus 1 delete row in delete_sidecar (k2@30).
+        assert_eq!(sealed.storage().num_rows(), 4);
+        assert_eq!(sealed.delete_sidecar().len(), 1);
+
+        let ids = sealed
+            .storage()
+            .column(0)
+            .as_any()
+            .downcast_ref::<arrow_array::StringArray>()
+            .expect("id col");
+        let vals = sealed
+            .storage()
+            .column(1)
+            .as_any()
+            .downcast_ref::<arrow_array::Int64Array>()
+            .expect("v col");
+        let tags = sealed
+            .storage()
+            .column(2)
+            .as_any()
+            .downcast_ref::<arrow_array::StringArray>()
+            .expect("tag col");
+
+        assert_eq!(ids.value(0), "k1");
+        assert_eq!(vals.value(0), 100);
+        assert_eq!(tags.value(0), "updated");
+
+        assert_eq!(ids.value(1), "k1");
+        assert_eq!(vals.value(1), 10);
+        assert!(tags.is_null(1));
+
+        assert_eq!(ids.value(2), "k2");
+        assert_eq!(vals.value(2), 20);
+        assert!(tags.is_null(2));
+
+        assert_eq!(ids.value(3), "k3");
+        assert_eq!(vals.value(3), 30);
+        assert_eq!(tags.value(3), "fresh");
     }
 }

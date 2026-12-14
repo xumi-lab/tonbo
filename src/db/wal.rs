@@ -513,7 +513,7 @@ where
     if let Some(handle) = db.wal_handle().cloned() {
         let provisional_id = handle.next_provisional_id();
         let append_submit_started = Instant::now();
-        let mut append_tickets = Vec::new();
+        let mut append_tickets = Vec::with_capacity(2);
         if let Some(ref batch) = upsert_batch {
             let ticket = handle
                 .txn_append(provisional_id, batch, commit_ts)
@@ -530,6 +530,15 @@ where
         }
         profile.wal_append_submit_ns = duration_ns_u64(append_submit_started.elapsed());
 
+        // Enqueue `txn_commit` back-to-back into the FIFO WAL channel BEFORE awaiting
+        // `.durable().await` so `DynAppend`/`DynDelete` + `TxnCommit` coalesce into a single fsync.
+        let wal_commit_submit_started = Instant::now();
+        let commit_ticket = handle
+            .txn_commit(provisional_id, commit_ts)
+            .await
+            .map_err(KeyExtractError::from)?;
+        profile.wal_commit_submit_ns = duration_ns_u64(wal_commit_submit_started.elapsed());
+
         let mut tracker = WalRangeAccumulator::default();
         let wal_append_wait_started = Instant::now();
         for ticket in append_tickets {
@@ -540,13 +549,6 @@ where
         profile.wal_append_ns = profile
             .wal_append_submit_ns
             .saturating_add(profile.wal_append_wait_ns);
-
-        let wal_commit_submit_started = Instant::now();
-        let commit_ticket = handle
-            .txn_commit(provisional_id, commit_ts)
-            .await
-            .map_err(KeyExtractError::from)?;
-        profile.wal_commit_submit_ns = duration_ns_u64(wal_commit_submit_started.elapsed());
 
         let wal_commit_wait_started = Instant::now();
         let commit_ack = commit_ticket

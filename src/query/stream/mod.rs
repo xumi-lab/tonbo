@@ -2,6 +2,7 @@
 
 pub(crate) mod merge;
 pub(crate) mod package;
+pub(crate) mod vectorized;
 
 use core::fmt;
 use std::{

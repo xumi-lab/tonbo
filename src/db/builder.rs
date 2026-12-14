@@ -445,6 +445,29 @@ pub struct DbBuilder<S = Unconfigured> {
     compaction_options: Option<CompactionOptions>,
     minor_compaction: Option<MinorCompactionOptions>,
     seal_policy: Option<Arc<dyn crate::inmem::policy::SealPolicy + Send + Sync>>,
+    sst_write_options: SstWriteOptions,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct SstWriteOptions {
+    max_row_group_rows: Option<usize>,
+    data_page_size_limit: Option<usize>,
+    data_page_row_count_limit: Option<usize>,
+}
+
+impl SstWriteOptions {
+    fn apply(self, mut cfg: SsTableConfig) -> SsTableConfig {
+        if let Some(rows) = self.max_row_group_rows {
+            cfg = cfg.with_max_row_group_rows(rows);
+        }
+        if let Some(bytes) = self.data_page_size_limit {
+            cfg = cfg.with_data_page_size_limit(bytes);
+        }
+        if let Some(rows) = self.data_page_row_count_limit {
+            cfg = cfg.with_data_page_row_count_limit(rows);
+        }
+        cfg
+    }
 }
 
 /// Error returned when building a [`DB`] through [`DbBuilder`].
@@ -788,6 +811,7 @@ impl DbBuilder<Unconfigured> {
             compaction_options: None,
             minor_compaction: Some(MinorCompactionOptions::default()),
             seal_policy: None,
+            sst_write_options: SstWriteOptions::default(),
         }
     }
 
@@ -809,6 +833,7 @@ impl DbBuilder<Unconfigured> {
             compaction_options: self.compaction_options,
             minor_compaction: self.minor_compaction,
             seal_policy: self.seal_policy,
+            sst_write_options: self.sst_write_options,
         })
     }
 
@@ -850,6 +875,7 @@ impl DbBuilder<Unconfigured> {
             compaction_options: self.compaction_options,
             minor_compaction: self.minor_compaction,
             seal_policy: self.seal_policy,
+            sst_write_options: self.sst_write_options,
         })
     }
 
@@ -868,6 +894,7 @@ impl DbBuilder<Unconfigured> {
             compaction_options: self.compaction_options,
             minor_compaction: self.minor_compaction,
             seal_policy: self.seal_policy,
+            sst_write_options: self.sst_write_options,
         })
     }
 
@@ -890,6 +917,7 @@ impl DbBuilder<Unconfigured> {
             compaction_options: self.compaction_options,
             minor_compaction: self.minor_compaction,
             seal_policy: self.seal_policy,
+            sst_write_options: self.sst_write_options,
         })
     }
 
@@ -1008,16 +1036,16 @@ where
         id_allocator: Arc<AtomicU64>,
         schema: SchemaRef,
         extractor: Arc<dyn KeyProjection>,
+        sst_write_options: SstWriteOptions,
     ) -> Result<MinorCompactionState, DbBuildError>
     where
         FS: DynFs + FusioCas + 'static,
     {
         let route = layout.sst_route()?;
-        let config = Arc::new(
-            SsTableConfig::new(schema, route.fs, route.path.clone())
-                .with_key_extractor(extractor)
-                .with_target_level(cfg.target_level),
-        );
+        let base_cfg = SsTableConfig::new(schema, route.fs, route.path.clone())
+            .with_key_extractor(extractor)
+            .with_target_level(cfg.target_level);
+        let config = Arc::new(sst_write_options.apply(base_cfg));
         let compactor = MinorCompactor::with_id_allocator(
             cfg.segment_threshold,
             cfg.target_level,
@@ -1094,6 +1122,7 @@ where
             compaction_options,
             minor_compaction,
             seal_policy,
+            sst_write_options,
         } = self;
         let manifest_init = ManifestBootstrap::new(&layout);
         let file_ids = FileIdGenerator::default();
@@ -1129,6 +1158,7 @@ where
                 Arc::clone(id_allocator),
                 Arc::clone(&sstable_schema),
                 Arc::clone(&sstable_extractor),
+                sst_write_options,
             )?)
         } else {
             None
@@ -1141,6 +1171,7 @@ where
                 Arc::clone(id_allocator),
                 Arc::clone(&sstable_schema),
                 Arc::clone(&sstable_extractor),
+                sst_write_options,
             )?)
         } else {
             None
@@ -1227,6 +1258,27 @@ impl<S> DbBuilder<S> {
     #[must_use]
     pub fn schema_version(mut self, version: u32) -> Self {
         self.mode_config = self.mode_config.with_schema_version(version);
+        self
+    }
+
+    /// Override the maximum number of rows per Parquet row group written by SST flushes/compactions.
+    #[must_use]
+    pub fn with_sst_max_row_group_rows(mut self, rows: usize) -> Self {
+        self.sst_write_options.max_row_group_rows = Some(rows.max(1));
+        self
+    }
+
+    /// Override the maximum size in bytes per Parquet data page written by SST flushes/compactions.
+    #[must_use]
+    pub fn with_sst_data_page_size_limit(mut self, bytes: usize) -> Self {
+        self.sst_write_options.data_page_size_limit = Some(bytes.max(1));
+        self
+    }
+
+    /// Override the maximum number of rows per Parquet data page written by SST flushes/compactions.
+    #[must_use]
+    pub fn with_sst_data_page_row_count_limit(mut self, rows: usize) -> Self {
+        self.sst_write_options.data_page_row_count_limit = Some(rows.max(1));
         self
     }
 }
@@ -1639,11 +1691,19 @@ where
         id_allocator: Arc<AtomicU64>,
         schema: SchemaRef,
         extractor: Arc<dyn KeyProjection>,
+        sst_write_options: SstWriteOptions,
     ) -> Result<MinorCompactionState, DbBuildError>
     where
         FS: DynFs + FusioCas + 'static,
     {
-        Self::build_minor_compaction_state(layout, cfg, id_allocator, schema, extractor)
+        Self::build_minor_compaction_state(
+            layout,
+            cfg,
+            id_allocator,
+            schema,
+            extractor,
+            sst_write_options,
+        )
     }
 
     fn compaction_worker_state_for_table(
@@ -1651,11 +1711,12 @@ where
         id_allocator: Arc<AtomicU64>,
         schema: SchemaRef,
         extractor: Arc<dyn KeyProjection>,
+        sst_write_options: SstWriteOptions,
     ) -> Result<(Arc<SsTableConfig>, Arc<AtomicU64>), DbBuildError> {
         let route = layout.sst_route()?;
-        let config = Arc::new(
-            SsTableConfig::new(schema, route.fs, route.path.clone()).with_key_extractor(extractor),
-        );
+        let base_cfg =
+            SsTableConfig::new(schema, route.fs, route.path.clone()).with_key_extractor(extractor);
+        let config = Arc::new(sst_write_options.apply(base_cfg));
         Ok((config, id_allocator))
     }
 
@@ -1724,6 +1785,7 @@ where
             compaction_options,
             minor_compaction,
             seal_policy,
+            sst_write_options,
         } = self;
         state.prepare().await?;
         let layout = state.layout()?;
@@ -1767,6 +1829,7 @@ where
                     Arc::clone(id_allocator),
                     Arc::clone(&sstable_schema),
                     Arc::clone(&sstable_extractor),
+                    sst_write_options,
                 )?)
             } else {
                 None
@@ -1779,6 +1842,7 @@ where
                     Arc::clone(id_allocator),
                     Arc::clone(&sstable_schema),
                     Arc::clone(&sstable_extractor),
+                    sst_write_options,
                 )?)
             } else {
                 None
@@ -1840,6 +1904,7 @@ where
                 compaction_options,
                 minor_compaction,
                 seal_policy,
+                sst_write_options,
             }
             .build_with_layout(executor, layout)
             .await

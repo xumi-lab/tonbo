@@ -65,7 +65,10 @@ use crate::{
 };
 
 const MVCC_SEQUENCE_COL: &str = "_sequence";
-const SST_DATA_PAGE_SIZE_LIMIT: usize = 8 * 1024 * 1024;
+/// Default maximum Parquet data page size limit (64 KiB for point-lookup efficiency).
+pub const DEFAULT_SST_DATA_PAGE_SIZE_LIMIT: usize = 64 * 1024;
+/// Default maximum number of rows per Parquet data page.
+pub const DEFAULT_SST_DATA_PAGE_ROW_COUNT_LIMIT: usize = 2 * 1024;
 
 /// Identifier for an SSTable stored on disk.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -86,8 +89,8 @@ impl SsTableId {
 /// Default iteration budget used by merge operations to guard against runaway loops.
 /// `usize::MAX` disables the guard; set explicitly via config when debugging.
 pub const DEFAULT_MERGE_ITERATION_BUDGET: usize = usize::MAX;
-/// Default maximum number of rows per Parquet row group (Parquet default is 1M rows).
-pub const DEFAULT_MAX_ROW_GROUP_ROWS: usize = 1024 * 1024;
+/// Default maximum number of rows per Parquet row group (32K rows for fine-grained pruning).
+pub const DEFAULT_MAX_ROW_GROUP_ROWS: usize = 32 * 1024;
 
 /// Configuration bundle shared by SSTable builders and readers.
 #[derive(Clone)]
@@ -101,6 +104,8 @@ pub struct SsTableConfig {
     key_extractor: Option<Arc<dyn KeyProjection>>,
     merge_iteration_budget: usize,
     max_row_group_rows: usize,
+    data_page_size_limit: usize,
+    data_page_row_count_limit: usize,
 }
 
 impl SsTableConfig {
@@ -116,6 +121,8 @@ impl SsTableConfig {
             key_extractor: None,
             merge_iteration_budget: DEFAULT_MERGE_ITERATION_BUDGET,
             max_row_group_rows: DEFAULT_MAX_ROW_GROUP_ROWS,
+            data_page_size_limit: DEFAULT_SST_DATA_PAGE_SIZE_LIMIT,
+            data_page_row_count_limit: DEFAULT_SST_DATA_PAGE_ROW_COUNT_LIMIT,
         }
     }
 
@@ -209,6 +216,28 @@ impl SsTableConfig {
     pub fn max_row_group_rows(&self) -> usize {
         self.max_row_group_rows
     }
+
+    /// Configure the maximum size in bytes per Parquet data page.
+    pub fn with_data_page_size_limit(mut self, bytes: usize) -> Self {
+        self.data_page_size_limit = bytes.max(1);
+        self
+    }
+
+    /// Access the configured maximum data page size in bytes.
+    pub fn data_page_size_limit(&self) -> usize {
+        self.data_page_size_limit
+    }
+
+    /// Configure the maximum number of rows per Parquet data page.
+    pub fn with_data_page_row_count_limit(mut self, rows: usize) -> Self {
+        self.data_page_row_count_limit = rows.max(1);
+        self
+    }
+
+    /// Access the configured maximum data page row count.
+    pub fn data_page_row_count_limit(&self) -> usize {
+        self.data_page_row_count_limit
+    }
 }
 
 impl fmt::Debug for SsTableConfig {
@@ -221,6 +250,8 @@ impl fmt::Debug for SsTableConfig {
             .field("has_key_extractor", &self.key_extractor.is_some())
             .field("merge_iteration_budget", &self.merge_iteration_budget)
             .field("max_row_group_rows", &self.max_row_group_rows)
+            .field("data_page_size_limit", &self.data_page_size_limit)
+            .field("data_page_row_count_limit", &self.data_page_row_count_limit)
             .finish()
     }
 }
@@ -951,7 +982,9 @@ fn writer_properties(config: &SsTableConfig, schema: &SchemaRef) -> WriterProper
         // Always emit page indexes for SST reads.
         .set_statistics_enabled(EnabledStatistics::Page)
         .set_offset_index_disabled(false)
-        .set_data_page_size_limit(SST_DATA_PAGE_SIZE_LIMIT)
+        .set_write_batch_size(config.data_page_row_count_limit().clamp(1, 256))
+        .set_data_page_size_limit(config.data_page_size_limit())
+        .set_data_page_row_count_limit(config.data_page_row_count_limit())
         .set_max_row_group_size(config.max_row_group_rows());
     for column in bloom_filter_columns(config, schema) {
         builder = builder.set_column_bloom_filter_enabled(column, true);
@@ -2667,5 +2700,82 @@ mod tests {
 
         assert_eq!(stream_schema.fields().len(), 1);
         assert!(stream.next().await.is_none());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn sstable_config_applies_fine_grained_row_group_and_data_page_limits() {
+        use arrow_array::StringArray;
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Utf8, false),
+            Field::new("val", DataType::Int32, false),
+        ]));
+        let extractor: Arc<dyn KeyProjection> =
+            crate::extractor::projection_for_field(Arc::clone(&schema), 0)
+                .expect("extractor")
+                .into();
+        let tempdir = tempfile::tempdir().expect("tempdir");
+        let fs: Arc<dyn DynFs> = Arc::new(LocalFs {});
+        let root = Path::from(tempdir.path().to_string_lossy().to_string());
+
+        let default_cfg = SsTableConfig::new(Arc::clone(&schema), Arc::clone(&fs), root.clone());
+        assert_eq!(default_cfg.max_row_group_rows(), DEFAULT_MAX_ROW_GROUP_ROWS);
+        assert_eq!(
+            default_cfg.data_page_size_limit(),
+            DEFAULT_SST_DATA_PAGE_SIZE_LIMIT
+        );
+        assert_eq!(
+            default_cfg.data_page_row_count_limit(),
+            DEFAULT_SST_DATA_PAGE_ROW_COUNT_LIMIT
+        );
+
+        let custom_cfg = Arc::new(
+            default_cfg
+                .with_key_extractor(extractor)
+                .with_max_row_group_rows(50)
+                .with_data_page_size_limit(4096)
+                .with_data_page_row_count_limit(20),
+        );
+        assert_eq!(custom_cfg.max_row_group_rows(), 50);
+        assert_eq!(custom_cfg.data_page_size_limit(), 4096);
+        assert_eq!(custom_cfg.data_page_row_count_limit(), 20);
+
+        let ids: Vec<String> = (0..120).map(|i| format!("k{i:04}")).collect();
+        let id_refs: Vec<&str> = ids.iter().map(String::as_str).collect();
+        let vals: Vec<i32> = (0..120).collect();
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(StringArray::from(id_refs)),
+                Arc::new(arrow_array::Int32Array::from(vals)),
+            ],
+        )
+        .expect("batch");
+        let immutable =
+            crate::inmem::immutable::memtable::segment_from_batch_with_key_name(batch, "id")
+                .expect("immutable");
+
+        let mut writer = ParquetTableWriter::new(
+            Arc::clone(&custom_cfg),
+            SsTableDescriptor::new(SsTableId::new(1), 0),
+        );
+        writer.stage_immutable(&immutable).expect("stage");
+        let sst = writer.finish(NoopExecutor).await.expect("finish sst");
+
+        let data_path = sst.descriptor().data_path().expect("data path").clone();
+        let file = custom_cfg.fs().open(&data_path).await.expect("open sst");
+        let size = file.size().await.expect("size");
+        let mut reader = AsyncReader::new(file, size, UnpinExec(NoopExecutor))
+            .await
+            .expect("async reader");
+        let meta = ParquetMetaDataReader::new()
+            .with_page_index_policy(PageIndexPolicy::Required)
+            .load_and_finish(&mut reader, size)
+            .await
+            .expect("load metadata with page index");
+        // 120 rows with max_row_group_rows = 50 must split into 3 row groups (50, 50, 20).
+        assert_eq!(meta.num_row_groups(), 3);
+        let offset_index = meta.offset_index().expect("offset index emitted");
+        assert!(offset_index[0][0].page_locations().len() >= 2);
     }
 }

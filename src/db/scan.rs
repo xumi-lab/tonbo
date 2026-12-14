@@ -6,7 +6,7 @@ use std::{
 };
 
 use aisle::PruneRequest;
-use arrow_array::RecordBatch;
+use arrow_array::{Array, RecordBatch};
 use arrow_schema::{DataType, Schema, SchemaRef};
 use fusio::{
     DynFs,
@@ -36,7 +36,7 @@ use crate::{
     mutation::DynMutation,
     mvcc::{MVCC_COMMIT_COL, Timestamp},
     ondisk::{
-        bloom::{BatchedAsyncReader, BloomFilterCache, SstBloomFilterProvider},
+        bloom::{BloomFilterCache, SstBloomFilterProvider},
         metadata::ParquetMetadataCache,
         scan::{DeleteStreamWithExtractor, SstableScan, UnpinExec},
         sstable::{
@@ -408,15 +408,11 @@ where
     } else {
         Expr::and(vec![sanitized_predicate, commit_predicate])
     };
-    let bloom_file = ctx.fs.open(data_path).await.map_err(SsTableError::Fs)?;
-    let size = bloom_file.size().await.map_err(SsTableError::Fs)?;
-    let reader = BatchedAsyncReader::new(bloom_file, size, ctx.executor.clone())
-        .await
-        .map_err(SsTableError::Fs)?;
     let mut provider = SstBloomFilterProvider::new(
+        Arc::clone(&ctx.fs),
         data_path.clone(),
         Arc::clone(&metadata),
-        reader,
+        ctx.executor.clone(),
         Arc::clone(&ctx.bloom_cache),
     );
     let prune_result =
@@ -763,8 +759,11 @@ where
         let merge = MergeStream::from_vec(streams, limit_for_merge, Some(Order::Asc))
             .await
             .map_err(crate::db::DBError::from)?;
+        let pkg_batch_size = limit.map_or(DEFAULT_SCAN_BATCH_ROWS, |l| {
+            l.clamp(1, DEFAULT_SCAN_BATCH_ROWS)
+        });
         let package = PackageStream::with_limit(
-            DEFAULT_SCAN_BATCH_ROWS,
+            pkg_batch_size,
             merge,
             Arc::clone(&scan_schema),
             Arc::clone(&result_projection),
@@ -946,6 +945,161 @@ where
         Ok(streams)
     }
 
+    pub(crate) async fn collect_sst_vectorized_runs(
+        &self,
+        plan: &ScanPlan,
+        exec_scan_schema: &SchemaRef,
+    ) -> Result<Vec<crate::query::stream::vectorized::SstVectorizedRun>, crate::db::DBError>
+    where
+        E: 'static,
+    {
+        let current_schema = self.current_schema();
+        let mut runs = Vec::with_capacity(plan.sst_selections.len());
+
+        for sst in plan.sst_selections() {
+            let selection = match &sst.selection {
+                ScanSelection::Sst(selection) => selection,
+                ScanSelection::AllRows => {
+                    return Err(crate::db::DBError::SsTable(
+                        SsTableError::InvalidScanSelection {
+                            selection: "AllRows",
+                        },
+                    ));
+                }
+                ScanSelection::KeyRange(_) => {
+                    return Err(crate::db::DBError::SsTable(
+                        SsTableError::InvalidScanSelection {
+                            selection: "KeyRange",
+                        },
+                    ));
+                }
+            };
+            let data_path = storage_path_from_manifest(&self.sst_root, sst.entry.data_path());
+            let executor: E = (**self.executor()).clone();
+            let projected_schema = Arc::clone(&selection.projected_schema);
+
+            let sst_row_filter = plan.pushdown_predicate.as_ref().and_then(|pred| {
+                let options = ArrowReaderOptions::new().with_page_index(true);
+                let arrow_metadata =
+                    ArrowReaderMetadata::try_new(Arc::clone(&selection.metadata), options).ok()?;
+                let (sanitized, _) = sanitize_predicate_for_sst_schema(
+                    pred,
+                    &plan.scan_schema,
+                    Some(&current_schema),
+                    arrow_metadata.schema(),
+                );
+                (!matches!(sanitized, Expr::True)).then_some(sanitized)
+            });
+
+            let options = ParquetStreamOptions {
+                projection: Some(selection.projection.clone()),
+                row_groups: selection.row_groups.clone(),
+                row_selection: selection.row_set.to_row_selection(),
+                row_filter_predicate: sst_row_filter.as_ref(),
+            };
+            let mut data_stream = open_parquet_stream_with_metadata(
+                Arc::clone(&self.fs),
+                data_path,
+                Arc::clone(&selection.metadata),
+                options,
+                executor.clone(),
+            )
+            .await
+            .map_err(crate::db::DBError::SsTable)?;
+
+            let mut data_batches = Vec::new();
+            while let Some(batch_res) = data_stream.next().await {
+                let mut raw_batch =
+                    batch_res.map_err(|e| crate::db::DBError::SsTable(SsTableError::Parquet(e)))?;
+                if raw_batch.num_rows() == 0 {
+                    continue;
+                }
+                if raw_batch.schema().as_ref() != projected_schema.as_ref() {
+                    raw_batch =
+                        crate::mode::adapt_record_batch_to_schema(&raw_batch, &projected_schema)?;
+                }
+                let commit_col = raw_batch
+                    .column_by_name(MVCC_COMMIT_COL)
+                    .and_then(|c| c.as_any().downcast_ref::<arrow_array::UInt64Array>())
+                    .ok_or_else(|| {
+                        crate::db::DBError::SsTable(SsTableError::Parquet(
+                            ParquetError::ArrowError(
+                                "SST data batch missing UInt64 _commit_ts column".to_string(),
+                            ),
+                        ))
+                    })?
+                    .clone();
+                if commit_col.null_count() > 0 {
+                    return Err(crate::db::DBError::SsTable(SsTableError::Parquet(
+                        ParquetError::ArrowError("_commit_ts column contains nulls".to_string()),
+                    )));
+                }
+                let adapted =
+                    crate::mode::adapt_record_batch_to_schema(&raw_batch, exec_scan_schema)?;
+                data_batches.push((adapted, commit_col));
+            }
+
+            let mut delete_batches = Vec::new();
+            if let Some(delete_path) = sst.entry.delete_path() {
+                let delete_selection = selection.delete_selection.as_ref().ok_or_else(|| {
+                    crate::db::DBError::SsTable(SsTableError::InvalidScanSelection {
+                        selection: "missing delete sidecar selection",
+                    })
+                })?;
+                let delete_path = storage_path_from_manifest(&self.sst_root, delete_path);
+                let del_options = ParquetStreamOptions {
+                    projection: Some(delete_selection.projection.clone()),
+                    row_groups: None,
+                    row_selection: None,
+                    row_filter_predicate: None,
+                };
+                let mut del_stream = open_parquet_stream_with_metadata(
+                    Arc::clone(&self.fs),
+                    delete_path,
+                    Arc::clone(&delete_selection.metadata),
+                    del_options,
+                    executor,
+                )
+                .await
+                .map_err(crate::db::DBError::SsTable)?;
+
+                while let Some(del_res) = del_stream.next().await {
+                    let del_batch = del_res
+                        .map_err(|e| crate::db::DBError::SsTable(SsTableError::Parquet(e)))?;
+                    if del_batch.num_rows() == 0 {
+                        continue;
+                    }
+                    let commit_col = del_batch
+                        .column_by_name(MVCC_COMMIT_COL)
+                        .and_then(|c| c.as_any().downcast_ref::<arrow_array::UInt64Array>())
+                        .ok_or_else(|| {
+                            crate::db::DBError::SsTable(SsTableError::Parquet(
+                                ParquetError::ArrowError(
+                                    "SST delete sidecar missing UInt64 _commit_ts column"
+                                        .to_string(),
+                                ),
+                            ))
+                        })?
+                        .clone();
+                    delete_batches.push((del_batch, commit_col));
+                }
+            } else if selection.delete_selection.is_some() {
+                return Err(crate::db::DBError::SsTable(
+                    SsTableError::InvalidScanSelection {
+                        selection: "unexpected delete sidecar selection",
+                    },
+                ));
+            }
+
+            runs.push(crate::query::stream::vectorized::SstVectorizedRun {
+                data_batches,
+                delete_batches,
+            });
+        }
+
+        Ok(runs)
+    }
+
     pub(crate) fn scan_immutable_rows_at(
         &self,
         read_ts: Timestamp,
@@ -1002,6 +1156,69 @@ where
     #[cfg(test)]
     pub fn scan(&self) -> ScanBuilder<'_, FS, E> {
         ScanBuilder::new(self)
+    }
+
+    #[inline]
+    pub(crate) fn mutable_mem(&self) -> &crate::inmem::mutable::memtable::DynMem {
+        &self.mem
+    }
+
+    pub(crate) fn immutable_segments_by_indexes(
+        &self,
+        indexes: &[usize],
+    ) -> Vec<Arc<ImmutableSegment>> {
+        let seal = self.seal_state_lock();
+        indexes
+            .iter()
+            .filter_map(|idx| seal.immutables.get(*idx).cloned())
+            .collect()
+    }
+
+    pub(crate) fn clone_immutable_segments(&self) -> Vec<Arc<ImmutableSegment>> {
+        self.seal_state_lock().immutables.clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn seal_mutable_to_immutable_for_test(&self) -> Result<(), KeyExtractError> {
+        if let Some(seg) = self.mem.seal_now()? {
+            let range = self.take_mutable_wal_range();
+            self.add_immutable(seg, range);
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn flush_immutables_for_test(
+        &self,
+        sst_id: u64,
+    ) -> Result<crate::ondisk::sstable::SsTable, SsTableError> {
+        use crate::ondisk::sstable::{SsTableConfig, SsTableDescriptor, SsTableId};
+
+        let sst_cfg = Arc::new(
+            SsTableConfig::new(
+                self.current_schema(),
+                Arc::clone(&self.fs),
+                self.sst_root.clone(),
+            )
+            .with_key_extractor(Arc::clone(self.extractor())),
+        );
+        self.flush_immutables_with_descriptor(
+            sst_cfg,
+            SsTableDescriptor::new(SsTableId::new(sst_id), 0),
+        )
+        .await
+    }
+}
+
+impl<FS, E> super::DB<FS, E>
+where
+    FS: crate::manifest::ManifestFs<E>,
+    E: Executor + Timer + Clone + 'static,
+    <FS as fusio::fs::Fs>::File: fusio::durability::FileCommit,
+{
+    #[inline]
+    pub(crate) fn inner_ref(&self) -> &DbInner<FS, E> {
+        &self.inner
     }
 }
 
@@ -1274,6 +1491,29 @@ where
 
     /// Execute the scan and collect all batches into a vector.
     pub async fn collect(self) -> Result<Vec<RecordBatch>, crate::db::DBError> {
+        let can_vectorize = self.staged_overlay.is_none() && {
+            let ks = self.db.extractor().key_schema();
+            ks.fields().len() == 1
+                && matches!(ks.field(0).data_type(), DataType::Binary | DataType::Utf8)
+        };
+        if can_vectorize {
+            let predicate = self.predicate.clone().unwrap_or(Expr::True);
+            let snapshot = match self.snapshot_source {
+                SnapshotSource::Preexisting(snap) => snap.clone(),
+                SnapshotSource::Lazy => self.db.begin_snapshot().await?,
+            };
+            let plan = snapshot
+                .plan_scan(self.db, &predicate, self.projection.as_ref(), self.limit)
+                .await?;
+            if let Some(batches) =
+                crate::query::stream::vectorized::collect_vectorized_scan(self.db, &plan).await?
+            {
+                return Ok(batches);
+            }
+            let (stream, _) =
+                execute_with_txn_scan(self.db, plan, None, ScanSetupProfile::default()).await?;
+            return stream.try_collect().await;
+        }
         self.stream().await?.try_collect().await
     }
 }
@@ -1328,8 +1568,11 @@ where
         .map_err(crate::db::DBError::from)?;
     profile.merge_init_ns = duration_ns_u64(merge_started.elapsed());
     let package_started = Instant::now();
+    let pkg_batch_size = limit.map_or(DEFAULT_SCAN_BATCH_ROWS, |l| {
+        l.clamp(1, DEFAULT_SCAN_BATCH_ROWS)
+    });
     let package = PackageStream::with_limit(
-        DEFAULT_SCAN_BATCH_ROWS,
+        pkg_batch_size,
         merge,
         Arc::clone(&scan_schema),
         Arc::clone(&result_projection),
@@ -1351,7 +1594,7 @@ fn duration_ns_u64(duration: std::time::Duration) -> u64 {
     u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX)
 }
 
-fn find_bloom_filter_column(predicate: &Expr) -> Option<&str> {
+pub(crate) fn find_bloom_filter_column(predicate: &Expr) -> Option<&str> {
     match predicate {
         Expr::BloomFilterEq { column, .. } | Expr::BloomFilterInList { column, .. } => {
             Some(column.as_str())

@@ -6,7 +6,7 @@ use std::{
 };
 
 use thiserror::Error;
-use typed_arrow_dyn::{DynCellRaw, DynRowRaw, DynViewError};
+use typed_arrow_dyn::{DynCell, DynCellRaw, DynRowRaw, DynViewError};
 
 use super::{KeyOwned, owned::KeyOwnedError};
 
@@ -139,15 +139,292 @@ impl Hash for KeyRow {
 // Cross-type comparison with KeyOwned
 impl PartialEq<KeyOwned> for KeyRow {
     fn eq(&self, other: &KeyOwned) -> bool {
-        let right = other.as_raw().expect("owned key must remain convertible");
-        dyn_rows_equal(self.as_dyn(), &right)
+        dyn_raw_owned_equal(self.as_dyn(), other.as_row().cells())
     }
 }
 
 impl PartialOrd<KeyOwned> for KeyRow {
     fn partial_cmp(&self, other: &KeyOwned) -> Option<Ordering> {
-        let right = other.as_raw().expect("owned key must remain convertible");
-        Some(dyn_rows_cmp(self.as_dyn(), &right))
+        Some(dyn_raw_owned_cmp(self.as_dyn(), other.as_row().cells()))
+    }
+}
+
+#[inline]
+pub(crate) fn dyn_owned_rows_equal(lhs: &[Option<DynCell>], rhs: &[Option<DynCell>]) -> bool {
+    if lhs.len() != rhs.len() {
+        return false;
+    }
+    if lhs.len() == 1 {
+        return match (&lhs[0], &rhs[0]) {
+            (Some(DynCell::Bin(a)), Some(DynCell::Bin(b))) => a.as_slice() == b.as_slice(),
+            (Some(DynCell::Str(a)), Some(DynCell::Str(b))) => a.as_bytes() == b.as_bytes(),
+            (Some(DynCell::I64(a)), Some(DynCell::I64(b))) => a == b,
+            (Some(DynCell::U64(a)), Some(DynCell::U64(b))) => a == b,
+            (Some(DynCell::I32(a)), Some(DynCell::I32(b))) => a == b,
+            (Some(DynCell::U32(a)), Some(DynCell::U32(b))) => a == b,
+            (Some(a), Some(b)) => dyn_owned_cells_equal(a, b),
+            _ => false,
+        };
+    }
+    lhs.iter().zip(rhs.iter()).all(|(a, b)| match (a, b) {
+        (Some(left), Some(right)) => dyn_owned_cells_equal(left, right),
+        _ => false,
+    })
+}
+
+#[inline]
+pub(crate) fn dyn_owned_rows_cmp(lhs: &[Option<DynCell>], rhs: &[Option<DynCell>]) -> Ordering {
+    if lhs.len() == 1 && rhs.len() == 1 {
+        return match (&lhs[0], &rhs[0]) {
+            (Some(DynCell::Bin(a)), Some(DynCell::Bin(b))) => a.as_slice().cmp(b.as_slice()),
+            (Some(DynCell::Str(a)), Some(DynCell::Str(b))) => a.as_bytes().cmp(b.as_bytes()),
+            (Some(DynCell::I64(a)), Some(DynCell::I64(b))) => a.cmp(b),
+            (Some(DynCell::U64(a)), Some(DynCell::U64(b))) => a.cmp(b),
+            (Some(DynCell::I32(a)), Some(DynCell::I32(b))) => a.cmp(b),
+            (Some(DynCell::U32(a)), Some(DynCell::U32(b))) => a.cmp(b),
+            (Some(left), Some(right)) => dyn_owned_cells_cmp(left, right),
+            (Some(_), None) => Ordering::Greater,
+            (None, Some(_)) => Ordering::Less,
+            (None, None) => Ordering::Equal,
+        };
+    }
+    for (a, b) in lhs.iter().zip(rhs.iter()) {
+        match (a, b) {
+            (Some(left), Some(right)) => {
+                let ord = dyn_owned_cells_cmp(left, right);
+                if ord != Ordering::Equal {
+                    return ord;
+                }
+            }
+            (Some(_), None) => return Ordering::Greater,
+            (None, Some(_)) => return Ordering::Less,
+            (None, None) => continue,
+        }
+    }
+    lhs.len().cmp(&rhs.len())
+}
+
+#[inline]
+pub(crate) fn dyn_owned_rows_hash<H: Hasher>(cells: &[Option<DynCell>], state: &mut H) {
+    for cell in cells.iter().flatten() {
+        dyn_owned_cells_hash(cell, state);
+    }
+}
+
+fn dyn_raw_owned_equal(lhs: &DynRowRaw, rhs: &[Option<DynCell>]) -> bool {
+    if lhs.len() != rhs.len() {
+        return false;
+    }
+    lhs.cells()
+        .iter()
+        .zip(rhs.iter())
+        .all(|(a, b)| match (a, b) {
+            (Some(left), Some(right)) => dyn_raw_owned_cell_equal(left, right),
+            _ => false,
+        })
+}
+
+fn dyn_raw_owned_cmp(lhs: &DynRowRaw, rhs: &[Option<DynCell>]) -> Ordering {
+    for (a, b) in lhs.cells().iter().zip(rhs.iter()) {
+        match (a, b) {
+            (Some(left), Some(right)) => {
+                let ord = dyn_raw_owned_cell_cmp(left, right);
+                if ord != Ordering::Equal {
+                    return ord;
+                }
+            }
+            (Some(_), None) => return Ordering::Greater,
+            (None, Some(_)) => return Ordering::Less,
+            (None, None) => continue,
+        }
+    }
+    lhs.len().cmp(&rhs.len())
+}
+
+fn dyn_owned_cells_equal(lhs: &DynCell, rhs: &DynCell) -> bool {
+    use DynCell::*;
+    match (lhs, rhs) {
+        (Bool(a), Bool(b)) => a == b,
+        (I32(a), I32(b)) => a == b,
+        (I64(a), I64(b)) => a == b,
+        (U32(a), U32(b)) => a == b,
+        (U64(a), U64(b)) => a == b,
+        (F32(a), F32(b)) => floats_equal_f32(*a, *b),
+        (F64(a), F64(b)) => floats_equal_f64(*a, *b),
+        (Str(a), Str(b)) => a.as_bytes() == b.as_bytes(),
+        (Bin(a), Bin(b)) => a.as_slice() == b.as_slice(),
+        (Struct(a), Struct(b)) => {
+            if a.len() != b.len() {
+                return false;
+            }
+            for (ca, cb) in a.iter().zip(b.iter()) {
+                match (ca, cb) {
+                    (Some(la), Some(lb)) if dyn_owned_cells_equal(la, lb) => {}
+                    _ => return false,
+                }
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+fn dyn_owned_cells_cmp(lhs: &DynCell, rhs: &DynCell) -> Ordering {
+    use DynCell::*;
+    match (lhs, rhs) {
+        (Bool(a), Bool(b)) => a.cmp(b),
+        (I32(a), I32(b)) => a.cmp(b),
+        (I64(a), I64(b)) => a.cmp(b),
+        (U32(a), U32(b)) => a.cmp(b),
+        (U64(a), U64(b)) => a.cmp(b),
+        (F32(a), F32(b)) => floats_cmp_f32(*a, *b),
+        (F64(a), F64(b)) => floats_cmp_f64(*a, *b),
+        (Str(a), Str(b)) => a.as_bytes().cmp(b.as_bytes()),
+        (Bin(a), Bin(b)) => a.as_slice().cmp(b.as_slice()),
+        (Struct(a), Struct(b)) => {
+            for idx in 0..a.len().min(b.len()) {
+                let Some(ref cell_a) = a[idx] else {
+                    return Ordering::Less;
+                };
+                let Some(ref cell_b) = b[idx] else {
+                    return Ordering::Greater;
+                };
+                let ord = dyn_owned_cells_cmp(cell_a, cell_b);
+                if ord != Ordering::Equal {
+                    return ord;
+                }
+            }
+            a.len().cmp(&b.len())
+        }
+        _ => owned_cell_tag(lhs).cmp(&owned_cell_tag(rhs)),
+    }
+}
+
+fn dyn_owned_cells_hash<H: Hasher>(cell: &DynCell, state: &mut H) {
+    use DynCell::*;
+    owned_cell_tag(cell).hash(state);
+    match cell {
+        Bool(v) => v.hash(state),
+        I32(v) => v.hash(state),
+        I64(v) => v.hash(state),
+        U32(v) => v.hash(state),
+        U64(v) => v.hash(state),
+        F32(v) => hash_float_f32(*v, state),
+        F64(v) => hash_float_f64(*v, state),
+        Str(v) => {
+            let b = v.as_bytes();
+            b.len().hash(state);
+            state.write(b);
+        }
+        Bin(v) => {
+            let b = v.as_slice();
+            b.len().hash(state);
+            state.write(b);
+        }
+        Struct(children) => {
+            children.len().hash(state);
+            for value in children {
+                let child = value.as_ref().expect("struct key field contained null");
+                dyn_owned_cells_hash(child, state);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn dyn_raw_owned_cell_equal(lhs: &DynCellRaw, rhs: &DynCell) -> bool {
+    match (lhs, rhs) {
+        (DynCellRaw::Bool(a), DynCell::Bool(b)) => a == b,
+        (DynCellRaw::I32(a), DynCell::I32(b)) => a == b,
+        (DynCellRaw::I64(a), DynCell::I64(b)) => a == b,
+        (DynCellRaw::U32(a), DynCell::U32(b)) => a == b,
+        (DynCellRaw::U64(a), DynCell::U64(b)) => a == b,
+        (DynCellRaw::F32(a), DynCell::F32(b)) => floats_equal_f32(*a, *b),
+        (DynCellRaw::F64(a), DynCell::F64(b)) => floats_equal_f64(*a, *b),
+        (DynCellRaw::Str { ptr, len }, DynCell::Str(b)) => {
+            let a_bytes = unsafe { slice::from_raw_parts(ptr.as_ptr(), *len) };
+            a_bytes == b.as_bytes()
+        }
+        (DynCellRaw::Bin { ptr, len }, DynCell::Bin(b)) => {
+            let a_bytes = unsafe { slice::from_raw_parts(ptr.as_ptr(), *len) };
+            a_bytes == b.as_slice()
+        }
+        (DynCellRaw::Struct(a), DynCell::Struct(b)) => {
+            let view_a = unsafe { a.as_view() };
+            if view_a.len() != b.len() {
+                return false;
+            }
+            for (idx, cell_b) in b.iter().enumerate() {
+                let Some(cell_a) = view_a.get(idx).expect("struct field access succeeded") else {
+                    return false;
+                };
+                let Some(cell_b) = cell_b else {
+                    return false;
+                };
+                if !dyn_raw_owned_cell_equal(&cell_a.into_raw(), cell_b) {
+                    return false;
+                }
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+fn dyn_raw_owned_cell_cmp(lhs: &DynCellRaw, rhs: &DynCell) -> Ordering {
+    match (lhs, rhs) {
+        (DynCellRaw::Bool(a), DynCell::Bool(b)) => a.cmp(b),
+        (DynCellRaw::I32(a), DynCell::I32(b)) => a.cmp(b),
+        (DynCellRaw::I64(a), DynCell::I64(b)) => a.cmp(b),
+        (DynCellRaw::U32(a), DynCell::U32(b)) => a.cmp(b),
+        (DynCellRaw::U64(a), DynCell::U64(b)) => a.cmp(b),
+        (DynCellRaw::F32(a), DynCell::F32(b)) => floats_cmp_f32(*a, *b),
+        (DynCellRaw::F64(a), DynCell::F64(b)) => floats_cmp_f64(*a, *b),
+        (DynCellRaw::Str { ptr, len }, DynCell::Str(b)) => {
+            let a_bytes = unsafe { slice::from_raw_parts(ptr.as_ptr(), *len) };
+            a_bytes.cmp(b.as_bytes())
+        }
+        (DynCellRaw::Bin { ptr, len }, DynCell::Bin(b)) => {
+            let a_bytes = unsafe { slice::from_raw_parts(ptr.as_ptr(), *len) };
+            a_bytes.cmp(b.as_slice())
+        }
+        (DynCellRaw::Struct(a), DynCell::Struct(b)) => {
+            let view_a = unsafe { a.as_view() };
+            for (idx, cell_b) in b.iter().enumerate().take(view_a.len()) {
+                let Some(cell_a) = view_a.get(idx).expect("struct field access succeeded") else {
+                    return Ordering::Less;
+                };
+                let Some(cell_b) = cell_b else {
+                    return Ordering::Greater;
+                };
+                let ord = dyn_raw_owned_cell_cmp(&cell_a.into_raw(), cell_b);
+                if ord != Ordering::Equal {
+                    return ord;
+                }
+            }
+            view_a.len().cmp(&b.len())
+        }
+        _ => cell_tag(lhs).cmp(&owned_cell_tag(rhs)),
+    }
+}
+
+#[inline]
+fn owned_cell_tag(cell: &DynCell) -> u8 {
+    use DynCell::*;
+    match cell {
+        Str(_) => 0,
+        Bin(_) => 1,
+        U64(_) => 2,
+        U32(_) => 3,
+        I64(_) => 4,
+        I32(_) => 5,
+        F64(_) => 6,
+        F32(_) => 7,
+        Bool(_) => 8,
+        Struct(_) => 9,
+        I8(_) | I16(_) => 5,
+        U8(_) | U16(_) => 3,
+        _ => 255,
     }
 }
 

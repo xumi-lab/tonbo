@@ -4,7 +4,7 @@ use std::{
     cmp::Ordering,
     fmt,
     hash::{Hash, Hasher},
-    sync::Arc,
+    sync::{Arc, OnceLock},
 };
 
 use arrow_schema::{DataType, Field, Fields};
@@ -16,7 +16,7 @@ use serde::{
 use thiserror::Error;
 use typed_arrow_dyn::{DynCell, DynRowOwned, DynRowRaw, DynViewError};
 
-use super::row::{KeyRow, dyn_rows_cmp, dyn_rows_equal, dyn_rows_hash};
+use super::row::{KeyRow, dyn_owned_rows_cmp, dyn_owned_rows_equal, dyn_owned_rows_hash};
 
 /// Owned key stored as a dynamic row detached from batch lifetimes.
 #[derive(Clone, Debug)]
@@ -91,45 +91,118 @@ impl KeyOwned {
         Self::new(row)
     }
 
+    #[inline]
+    pub(crate) fn from_single_cell_with_fields(fields: Fields, cell: DynCell) -> Self {
+        KeyOwned::new(
+            DynRowOwned::try_new(fields, vec![Some(cell)]).expect("single component key cell"),
+        )
+    }
+
     fn from_single_cell(cell: DynCell) -> Self {
         let data_type = cell_data_type(&cell).expect("scalar key component must be supported");
-        let field = Arc::new(Field::new("k0", data_type, false));
-        let fields = Fields::from(vec![field]);
-        let cells = vec![Some(cell)];
-        KeyOwned::new(
-            DynRowOwned::try_new(fields, cells).expect("single component key construction"),
-        )
+        let fields = cached_single_key_fields(&data_type)
+            .unwrap_or_else(|| Fields::from(vec![Arc::new(Field::new("k0", data_type, false))]));
+        Self::from_single_cell_with_fields(fields, cell)
+    }
+}
+
+fn cached_single_key_fields(dt: &DataType) -> Option<Fields> {
+    static BIN: OnceLock<Fields> = OnceLock::new();
+    static UTF8: OnceLock<Fields> = OnceLock::new();
+    static I64: OnceLock<Fields> = OnceLock::new();
+    static U64: OnceLock<Fields> = OnceLock::new();
+    static I32: OnceLock<Fields> = OnceLock::new();
+    static U32: OnceLock<Fields> = OnceLock::new();
+    static BOOL: OnceLock<Fields> = OnceLock::new();
+    static F64: OnceLock<Fields> = OnceLock::new();
+    static F32: OnceLock<Fields> = OnceLock::new();
+
+    match dt {
+        DataType::Binary => Some(
+            BIN.get_or_init(|| {
+                Fields::from(vec![Arc::new(Field::new("k0", DataType::Binary, false))])
+            })
+            .clone(),
+        ),
+        DataType::Utf8 => Some(
+            UTF8.get_or_init(|| {
+                Fields::from(vec![Arc::new(Field::new("k0", DataType::Utf8, false))])
+            })
+            .clone(),
+        ),
+        DataType::Int64 => Some(
+            I64.get_or_init(|| {
+                Fields::from(vec![Arc::new(Field::new("k0", DataType::Int64, false))])
+            })
+            .clone(),
+        ),
+        DataType::UInt64 => Some(
+            U64.get_or_init(|| {
+                Fields::from(vec![Arc::new(Field::new("k0", DataType::UInt64, false))])
+            })
+            .clone(),
+        ),
+        DataType::Int32 => Some(
+            I32.get_or_init(|| {
+                Fields::from(vec![Arc::new(Field::new("k0", DataType::Int32, false))])
+            })
+            .clone(),
+        ),
+        DataType::UInt32 => Some(
+            U32.get_or_init(|| {
+                Fields::from(vec![Arc::new(Field::new("k0", DataType::UInt32, false))])
+            })
+            .clone(),
+        ),
+        DataType::Boolean => Some(
+            BOOL.get_or_init(|| {
+                Fields::from(vec![Arc::new(Field::new("k0", DataType::Boolean, false))])
+            })
+            .clone(),
+        ),
+        DataType::Float64 => Some(
+            F64.get_or_init(|| {
+                Fields::from(vec![Arc::new(Field::new("k0", DataType::Float64, false))])
+            })
+            .clone(),
+        ),
+        DataType::Float32 => Some(
+            F32.get_or_init(|| {
+                Fields::from(vec![Arc::new(Field::new("k0", DataType::Float32, false))])
+            })
+            .clone(),
+        ),
+        _ => None,
     }
 }
 
 impl PartialEq for KeyOwned {
+    #[inline]
     fn eq(&self, other: &Self) -> bool {
-        let left = self.as_raw().expect("owned key must remain convertible");
-        let right = other.as_raw().expect("owned key must remain convertible");
-        dyn_rows_equal(&left, &right)
+        dyn_owned_rows_equal(self.row.cells(), other.row.cells())
     }
 }
 
 impl Eq for KeyOwned {}
 
 impl PartialOrd for KeyOwned {
+    #[inline]
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
         Some(self.cmp(other))
     }
 }
 
 impl Ord for KeyOwned {
+    #[inline]
     fn cmp(&self, other: &Self) -> Ordering {
-        let left = self.as_raw().expect("owned key must remain convertible");
-        let right = other.as_raw().expect("owned key must remain convertible");
-        dyn_rows_cmp(&left, &right)
+        dyn_owned_rows_cmp(self.row.cells(), other.row.cells())
     }
 }
 
 impl Hash for KeyOwned {
+    #[inline]
     fn hash<H: Hasher>(&self, state: &mut H) {
-        let raw = self.as_raw().expect("owned key must remain convertible");
-        dyn_rows_hash(&raw, state);
+        dyn_owned_rows_hash(self.row.cells(), state);
     }
 }
 

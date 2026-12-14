@@ -15,7 +15,7 @@ use fusio::executor::Executor;
 use futures::Stream;
 use pin_project_lite::pin_project;
 use thiserror::Error;
-use typed_arrow_dyn::{DynBuilders, DynProjection, DynRow, DynSchema};
+use typed_arrow_dyn::{DynBuilders, DynRow};
 
 use crate::{
     mode::schema_projection_indices,
@@ -35,9 +35,7 @@ pin_project! {
         builder: DynRecordBatchBuilder,
         residual_predicate: Option<Expr>,
         evaluator: Option<ResidualEvaluator>,
-        scan_schema: SchemaRef,
-        scan_dyn_schema: DynSchema,
-        projection: Option<DynProjection>,
+        projection_indices: Option<Vec<usize>>,
         // Row limit applied after predicate evaluation.
         limit: Option<usize>,
         // Total rows emitted across all batches (for limit tracking).
@@ -82,7 +80,7 @@ where
         } else {
             None
         };
-        let projection = if scan_schema.as_ref() == result_schema.as_ref() {
+        let projection_indices = if scan_schema.as_ref() == result_schema.as_ref() {
             None
         } else {
             let indices =
@@ -93,7 +91,7 @@ where
                         message: err.to_string(),
                     })
                 })?;
-            Some(DynProjection::from_indices(scan_schema.as_ref(), indices)?)
+            Some(indices)
         };
         Ok(Self {
             row_count: 0,
@@ -102,9 +100,7 @@ where
             builder: DynRecordBatchBuilder::new(result_schema, batch_size),
             residual_predicate,
             evaluator,
-            scan_schema: Arc::clone(&scan_schema),
-            scan_dyn_schema: DynSchema::from_ref(scan_schema),
-            projection,
+            projection_indices,
             limit,
             total_emitted: 0,
         })
@@ -151,19 +147,16 @@ where
                                 }
                             }
                         }
-                        let projected = if let Some(projection) = this.projection.as_ref() {
-                            // Row is already owned, use it directly
-                            let mut builders = DynBuilders::new(Arc::clone(&*this.scan_schema), 1);
-                            builders.append_option_row(Some(row))?;
-                            let batch = builders.try_finish_into_batch()?;
-                            let raw =
-                                projection.project_row_raw(&*this.scan_dyn_schema, &batch, 0)?;
-                            raw.into_owned().map_err(StreamError::from)?
+                        let projected = if let Some(indices) = this.projection_indices.as_ref() {
+                            let mut cells = Vec::with_capacity(indices.len());
+                            for &idx in indices {
+                                cells.push(row.0.get(idx).cloned().flatten());
+                            }
+                            DynRow(cells)
                         } else {
-                            // Row is already owned
                             row
                         };
-                        if let Err(err) = this.builder.append_row(projected) {
+                        if let Err(err) = this.builder.append_row(projected, effective_batch_size) {
                             return Poll::Ready(Some(Err(err)));
                         }
                         *this.row_count += 1;
@@ -201,30 +194,32 @@ where
 struct DynRecordBatchBuilder {
     schema: SchemaRef,
     batch_size: usize,
-    builders: DynBuilders,
+    builders: Option<DynBuilders>,
 }
 
 impl DynRecordBatchBuilder {
     fn new(schema: SchemaRef, batch_size: usize) -> Self {
-        let builders = DynBuilders::new(schema.clone(), batch_size);
         Self {
             schema,
             batch_size,
-            builders,
+            builders: None,
         }
     }
 
-    fn append_row(&mut self, row: DynRow) -> Result<(), StreamError> {
-        self.builders.append_option_row(Some(row))?;
+    fn append_row(&mut self, row: DynRow, capacity_hint: usize) -> Result<(), StreamError> {
+        let cap = capacity_hint.max(1).min(self.batch_size);
+        let builders = self
+            .builders
+            .get_or_insert_with(|| DynBuilders::new(Arc::clone(&self.schema), cap));
+        builders.append_option_row(Some(row))?;
         Ok(())
     }
 
     fn finish_batch(&mut self) -> Result<RecordBatch, StreamError> {
-        let builders = std::mem::replace(
-            &mut self.builders,
-            DynBuilders::new(self.schema.clone(), self.batch_size),
-        );
-        Ok(builders.try_finish_into_batch()?)
+        match self.builders.take() {
+            Some(builders) => Ok(builders.try_finish_into_batch()?),
+            None => Ok(RecordBatch::new_empty(Arc::clone(&self.schema))),
+        }
     }
 }
 
@@ -246,18 +241,18 @@ pub enum ResidualError {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum TriState {
+pub(crate) enum TriState {
     True,
     False,
     Unknown,
 }
 
 impl TriState {
-    fn from_bool(value: bool) -> Self {
+    pub(crate) fn from_bool(value: bool) -> Self {
         if value { Self::True } else { Self::False }
     }
 
-    fn and(self, other: Self) -> Self {
+    pub(crate) fn and(self, other: Self) -> Self {
         match (self, other) {
             (Self::False, _) | (_, Self::False) => Self::False,
             (Self::True, Self::True) => Self::True,
@@ -265,7 +260,7 @@ impl TriState {
         }
     }
 
-    fn or(self, other: Self) -> Self {
+    pub(crate) fn or(self, other: Self) -> Self {
         match (self, other) {
             (Self::True, _) | (_, Self::True) => Self::True,
             (Self::False, Self::False) => Self::False,
@@ -273,7 +268,7 @@ impl TriState {
         }
     }
 
-    fn not(self) -> Self {
+    pub(crate) fn not(self) -> Self {
         match self {
             Self::True => Self::False,
             Self::False => Self::True,
@@ -281,7 +276,7 @@ impl TriState {
         }
     }
 
-    fn is_true(self) -> bool {
+    pub(crate) fn is_true(self) -> bool {
         matches!(self, Self::True)
     }
 }
@@ -520,7 +515,7 @@ fn numeric_compare(lhs: &ScalarValue, rhs: &ScalarValue) -> Option<std::cmp::Ord
 }
 
 // Compare an integer to a float without converting the integer to f64.
-fn compare_i128_f64(int_val: i128, float_val: f64) -> Option<std::cmp::Ordering> {
+pub(crate) fn compare_i128_f64(int_val: i128, float_val: f64) -> Option<std::cmp::Ordering> {
     if float_val.is_nan() {
         return None;
     }
@@ -623,14 +618,14 @@ fn bit_length_u64(value: u64) -> i32 {
     }
 }
 
-fn is_float_scalar(value: &ScalarValue) -> bool {
+pub(crate) fn is_float_scalar(value: &ScalarValue) -> bool {
     matches!(
         value,
         ScalarValue::Float16(_) | ScalarValue::Float32(_) | ScalarValue::Float64(_)
     )
 }
 
-fn scalar_to_i128(value: &ScalarValue) -> Option<i128> {
+pub(crate) fn scalar_to_i128(value: &ScalarValue) -> Option<i128> {
     match value {
         ScalarValue::Int8(Some(v)) => Some(i128::from(*v)),
         ScalarValue::Int16(Some(v)) => Some(i128::from(*v)),
@@ -644,7 +639,7 @@ fn scalar_to_i128(value: &ScalarValue) -> Option<i128> {
     }
 }
 
-fn scalar_to_f64(value: &ScalarValue) -> Option<f64> {
+pub(crate) fn scalar_to_f64(value: &ScalarValue) -> Option<f64> {
     match value {
         ScalarValue::Float16(Some(v)) => Some(f32::from(*v) as f64),
         ScalarValue::Float32(Some(v)) => Some(f64::from(*v)),
