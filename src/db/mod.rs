@@ -7,7 +7,7 @@
 use std::{
     collections::{BTreeMap, HashMap},
     sync::{
-        Arc, Mutex, MutexGuard,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
     time::Duration,
@@ -24,13 +24,13 @@ use fusio::{
 };
 use futures::lock::Mutex as AsyncMutex;
 use lockable::LockableHashMap;
-use wal::SealState;
 
 use crate::compaction::{CompactionHandle, MinorCompactor, metrics::CompactionBackpressureSignal};
 mod builder;
 mod compaction;
 mod error;
 pub(crate) mod scan;
+mod super_version;
 #[cfg(all(test, feature = "tokio"))]
 mod tests;
 mod wal;
@@ -41,6 +41,7 @@ pub use builder::{
 };
 pub use error::DBError;
 pub use scan::{DEFAULT_SCAN_BATCH_ROWS, ScanBuilder, ScanSetupProfile};
+pub(crate) use super_version::{SuperVersion, SuperVersionHub};
 pub(crate) use wal::{TxnWalPublishContext, WalFrameRange};
 
 #[cfg(not(test))]
@@ -54,7 +55,7 @@ pub use crate::{
         planner::{CompactionStrategy, LeveledPlannerConfig},
     },
     inmem::policy::{BatchesThreshold, NeverSeal, SealPolicy},
-    manifest::{ManifestError, ManifestFs, TableId, TableMeta, TonboManifest},
+    manifest::{ManifestError, ManifestFs, ManifestReadPolicy, TableId, TableMeta, TonboManifest},
     mode::DynModeConfig,
     query::{Expr, ScalarValue},
     schema::SchemaBuilder,
@@ -67,7 +68,7 @@ use crate::{
     inmem::mutable::DynMem,
     key::KeyOwned,
     manifest::{SstEntry, VersionEdit, VersionState, WalSegmentRef},
-    mvcc::{CommitClock, ReadView, Timestamp},
+    mvcc::{CommitClock, CommitLease, ReadView, Timestamp},
     ondisk::{
         bloom::{BloomFilterCache, default_bloom_cache},
         metadata::{ParquetMetadataCache, default_parquet_metadata_cache},
@@ -231,15 +232,12 @@ fn version_from_state(state: VersionState) -> Version {
 
 #[derive(Debug, Default)]
 pub(crate) struct SnapshotPinRegistry {
-    pins: Mutex<BTreeMap<Timestamp, usize>>,
+    pins: parking_lot::Mutex<BTreeMap<Timestamp, usize>>,
 }
 
 impl SnapshotPinRegistry {
-    fn pin(self: &Arc<Self>, manifest_ts: Timestamp) -> SnapshotPinGuard {
-        let mut guard = self
-            .pins
-            .lock()
-            .expect("snapshot pin registry mutex poisoned");
+    pub(crate) fn pin(self: &Arc<Self>, manifest_ts: Timestamp) -> SnapshotPinGuard {
+        let mut guard = self.pins.lock();
         let count = guard.entry(manifest_ts).or_insert(0);
         *count = count.saturating_add(1);
         drop(guard);
@@ -251,20 +249,22 @@ impl SnapshotPinRegistry {
         }
     }
 
+    pub(crate) fn pin_for_manifest(
+        self: &Arc<Self>,
+        manifest_snapshot: &crate::manifest::TableSnapshot,
+    ) -> Option<SnapshotPinGuard> {
+        manifest_snapshot
+            .latest_version
+            .as_ref()
+            .map(|version| self.pin(version.commit_timestamp()))
+    }
+
     pub(crate) fn active_versions(&self) -> Vec<Timestamp> {
-        self.pins
-            .lock()
-            .expect("snapshot pin registry mutex poisoned")
-            .keys()
-            .copied()
-            .collect()
+        self.pins.lock().keys().copied().collect()
     }
 
     fn release(&self, manifest_ts: Timestamp) {
-        let mut guard = self
-            .pins
-            .lock()
-            .expect("snapshot pin registry mutex poisoned");
+        let mut guard = self.pins.lock();
         let Some(count) = guard.get_mut(&manifest_ts) else {
             return;
         };
@@ -556,6 +556,21 @@ where
         &self.inner.manifest
     }
 
+    /// Returns the active [`ManifestReadPolicy`] governing snapshot reads on this database.
+    pub fn manifest_read_policy(&self) -> ManifestReadPolicy {
+        self.inner.manifest.read_policy()
+    }
+
+    /// Explicitly synchronize the in-memory manifest snapshot from underlying storage.
+    ///
+    /// When [`ManifestReadPolicy::SingleWriterCached`] is enabled, normal reads reuse the cached
+    /// manifest snapshot maintained across local writes and compactions. Call this method to
+    /// incorporate manifest updates published externally (for example, by another process or remote
+    /// compactor) and update cached table metadata.
+    pub async fn refresh_manifest_snapshot(&self) -> Result<(), SnapshotError> {
+        self.inner.refresh_manifest_snapshot().await
+    }
+
     /// Evolve the table schema online to a newer `schema_version` without rewriting existing
     /// SSTables.
     ///
@@ -785,11 +800,14 @@ where
     pub(crate) schema: SchemaRef,
     pub(crate) delete_schema: SchemaRef,
     pub(crate) commit_ack_mode: CommitAckMode,
-    /// Mutable memtable with internal locking and auto-seal support.
-    mem: DynMem,
-    // Immutable in-memory runs (frozen memtables) in recency order (oldest..newest) plus metadata.
-    seal_state: Mutex<SealState>,
-    // Sealing policy (pure/lock-free) and last seal timestamp (held inside seal_state)
+    /// Coordinates atomic `(mem, immutables, manifest)` SuperVersion snapshots.
+    pub(crate) super_version_hub: Arc<SuperVersionHub>,
+    /// Serializes seal-and-swap operations on the active mutable memtable.
+    pub(crate) seal_op_lock: parking_lot::Mutex<()>,
+    extractor: Arc<dyn KeyProjection>,
+    delete_projection: Arc<dyn KeyProjection>,
+    current_schema: parking_lot::RwLock<SchemaRef>,
+    // Sealing policy (pure/lock-free) and last seal timestamp (held inside SuperVersionHub)
     policy: Arc<dyn SealPolicy + Send + Sync>,
     // Executor powering async subsystems such as the WAL.
     pub(crate) executor: Arc<E>,
@@ -859,11 +877,14 @@ where
     pub(crate) schema: SchemaRef,
     pub(crate) delete_schema: SchemaRef,
     pub(crate) commit_ack_mode: CommitAckMode,
-    /// Mutable memtable with internal locking and auto-seal support.
-    mem: DynMem,
-    // Immutable in-memory runs (frozen memtables) in recency order (oldest..newest) plus metadata.
-    seal_state: Mutex<SealState>,
-    // Sealing policy (pure/lock-free) and last seal timestamp (held inside seal_state)
+    /// Coordinates atomic `(mem, immutables, manifest)` SuperVersion snapshots.
+    pub(crate) super_version_hub: Arc<SuperVersionHub>,
+    /// Serializes seal-and-swap operations on the active mutable memtable.
+    pub(crate) seal_op_lock: parking_lot::Mutex<()>,
+    extractor: Arc<dyn KeyProjection>,
+    delete_projection: Arc<dyn KeyProjection>,
+    current_schema: parking_lot::RwLock<SchemaRef>,
+    // Sealing policy (pure/lock-free) and last seal timestamp (held inside SuperVersionHub)
     policy: Arc<dyn SealPolicy + Send + Sync>,
     // Executor powering async subsystems such as the WAL.
     pub(crate) executor: Arc<E>,
@@ -926,18 +947,18 @@ where
     <FS as fusio::fs::Fs>::File: fusio::durability::FileCommit,
 {
     #[inline]
-    fn seal_state_lock(&self) -> MutexGuard<'_, SealState> {
-        self.seal_state.lock().expect("seal_state mutex poisoned")
+    pub(crate) fn active_mem(&self) -> Arc<DynMem> {
+        self.super_version_hub.active_mem()
     }
 
     /// Access the key extractor for this DB.
     pub(crate) fn extractor(&self) -> &Arc<dyn KeyProjection> {
-        self.mem.extractor()
+        &self.extractor
     }
 
     /// Return the current Arrow schema for this table.
     pub(crate) fn current_schema(&self) -> SchemaRef {
-        self.mem.schema()
+        Arc::clone(&self.current_schema.read())
     }
 
     /// Return the latest cached [`TableMeta`] for this table.
@@ -991,19 +1012,30 @@ where
             .await
             .map_err(DBError::Manifest)?;
 
-        self.mem
-            .evolve_schema(Arc::clone(&new_schema))
-            .map_err(DBError::Key)?;
-
         {
-            let mut seal = self.seal_state_lock();
-            let mut adapted = Vec::with_capacity(seal.immutables.len());
-            for seg in &seal.immutables {
+            let _seal_op = self.seal_op_lock.lock();
+            self.active_mem()
+                .evolve_schema(Arc::clone(&new_schema))
+                .map_err(DBError::Key)?;
+
+            let current_imms = self.super_version_hub.clone_immutables_vec();
+            let mut adapted = Vec::with_capacity(current_imms.len());
+            for seg in &current_imms {
                 adapted.push(Arc::new(
                     seg.with_adapted_schema(&new_schema).map_err(DBError::Key)?,
                 ));
             }
-            seal.immutables = adapted;
+            *self.current_schema.write() = Arc::clone(&new_schema);
+            let (updated_manifest, cache_epoch) = self
+                .manifest
+                .try_cached_snapshot_with_epoch(self.manifest_table);
+            self.super_version_hub
+                .replace_immutables_and_manifest_after_evolve(
+                    adapted,
+                    updated_manifest,
+                    cache_epoch,
+                    self.manifest.is_cached(),
+                );
         }
 
         if let Some(minor) = &self.minor_compaction {
@@ -1022,7 +1054,7 @@ where
     /// The delete extractor uses a key-only schema (no value columns),
     /// matching the schema of delete sidecar parquet files.
     pub(crate) fn delete_extractor(&self) -> &Arc<dyn KeyProjection> {
-        self.mem.delete_projection()
+        &self.delete_projection
     }
 
     /// Access the shared bloom filter cache for pruning.
@@ -1049,31 +1081,22 @@ where
         self.snapshot_pins.pin(manifest_ts)
     }
 
-    fn snapshot_pin_for_manifest(
-        &self,
-        manifest_snapshot: &crate::manifest::TableSnapshot,
-    ) -> Option<SnapshotPinGuard> {
-        manifest_snapshot
-            .latest_version
-            .as_ref()
-            .map(|version| self.pin_snapshot_version(version.commit_timestamp()))
-    }
-
     /// Acquire a read guard to the mutable memtable (for testing/inspection).
     #[cfg(all(test, feature = "tokio"))]
-    pub(crate) fn mem_read(&self) -> crate::inmem::mutable::memtable::TestMemRef<'_> {
-        crate::inmem::mutable::memtable::TestMemRef(&self.mem)
+    pub(crate) fn mem_read(&self) -> crate::inmem::mutable::memtable::TestMemRef {
+        crate::inmem::mutable::memtable::TestMemRef(self.active_mem())
     }
 
     /// Replace the mutable memtable with one that has specified batch capacity (for testing).
     #[cfg(all(test, feature = "tokio"))]
     pub(crate) fn set_mem_capacity(&mut self, capacity: usize) {
-        self.mem = DynMem::with_capacity(
+        let fresh = Arc::new(DynMem::with_capacity(
             self.current_schema(),
-            Arc::clone(self.mem.extractor()),
-            Arc::clone(self.mem.delete_projection()),
+            Arc::clone(&self.extractor),
+            Arc::clone(&self.delete_projection),
             capacity,
-        );
+        ));
+        self.super_version_hub.swap_active_mem_for_test(fresh);
     }
 
     /// Seal the mutable memtable and return the sealed segment (for testing).
@@ -1081,7 +1104,26 @@ where
     pub(crate) fn seal_mutable(
         &self,
     ) -> Option<crate::inmem::immutable::memtable::ImmutableMemTable> {
-        self.mem.seal_now().expect("seal should not fail")
+        let _seal_op = self.seal_op_lock.lock();
+        let active = self.active_mem();
+        let built = active
+            .freeze_and_build_immutable()
+            .expect("seal should not fail");
+        if built.is_some() {
+            let fresh = Arc::new(active.empty_like(self.current_schema()));
+            self.super_version_hub.swap_active_mem_for_test(fresh);
+        }
+        built
+    }
+
+    #[cfg(test)]
+    pub(crate) fn first_immutable_wal_range(&self) -> Option<WalFrameRange> {
+        self.super_version_hub.first_immutable_wal_range()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn clear_immutables_for_test(&self) {
+        self.super_version_hub.clear_immutables_for_test();
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1099,12 +1141,26 @@ where
         executor: Arc<E>,
     ) -> Self {
         let now = executor.now();
+        manifest.seed_table_meta(&table_meta);
+        let extractor = Arc::clone(mem.extractor());
+        let delete_projection = Arc::clone(mem.delete_projection());
+        let current_schema = parking_lot::RwLock::new(mem.schema());
+        let (initial_manifest, manifest_cache_epoch) =
+            manifest.try_cached_snapshot_with_epoch(manifest_table);
+        let super_version_hub = Arc::new(SuperVersionHub::new(
+            Arc::new(mem),
+            initial_manifest,
+            manifest_cache_epoch,
+        ));
         Self {
             schema,
             delete_schema,
             commit_ack_mode,
-            mem,
-            seal_state: Mutex::new(SealState::default()),
+            super_version_hub,
+            seal_op_lock: parking_lot::Mutex::new(()),
+            extractor,
+            delete_projection,
+            current_schema,
             policy: crate::inmem::policy::default_policy(),
             executor,
             fs,
@@ -1252,7 +1308,8 @@ where
 
         self.apply_l0_backpressure().await?;
 
-        let commit_ts = self.next_commit_ts();
+        let commit_lease = self.begin_commit();
+        let commit_ts = commit_lease.timestamp();
         let mut wal_spans: Vec<(u64, u64)> = Vec::new();
         if let Some(handle) = self.wal_handle().cloned() {
             let provisional_id = handle.next_provisional_id();
@@ -1276,6 +1333,7 @@ where
             self.observe_mutable_wal_span(first, last);
         }
         self.insert_into_mutable(batch, commit_ts)?;
+        commit_lease.publish();
         self.maybe_seal_after_insert()?;
         if run_minor_compaction {
             self.maybe_run_minor_compaction().await.map_err(|err| {
@@ -1298,22 +1356,115 @@ where
         self.manifest_table
     }
 
-    /// Open a read-only snapshot pinned to the current manifest head.
+    /// Open a read-only snapshot pinned to the current `(mem, immutables, manifest)` SuperVersion.
     pub async fn begin_snapshot(&self) -> Result<TxSnapshot, SnapshotError> {
+        const MAX_DIRECT_SNAPSHOT_RETRIES: usize = 16;
+
+        if self.manifest.is_cached() {
+            let epoch = self.manifest.cache_epoch();
+            if let Some((sv, pin, read_view)) = self.super_version_hub.try_capture_cached_with_pin(
+                epoch,
+                &self.snapshot_pins,
+                &self.commit_clock,
+            ) {
+                return Ok(TxSnapshot::from_super_version(read_view, sv, pin));
+            }
+
+            let (cached, cache_epoch) = self
+                .manifest
+                .try_cached_snapshot_with_epoch(self.manifest_table);
+            if let Some(cached) = cached {
+                let (sv, pin, read_view) = self
+                    .super_version_hub
+                    .sync_cached_manifest_and_capture_with_pin(
+                        cached,
+                        cache_epoch,
+                        &self.snapshot_pins,
+                        &self.commit_clock,
+                    );
+                return Ok(TxSnapshot::from_super_version(read_view, sv, pin));
+            }
+
+            let table_meta = self.current_table_meta();
+            let (loaded, cache_epoch) = self
+                .manifest
+                .snapshot_latest_with_fallback_and_epoch(self.manifest_table, &table_meta)
+                .await?;
+            let (sv, pin, read_view) = self
+                .super_version_hub
+                .sync_cached_manifest_and_capture_with_pin(
+                    loaded,
+                    cache_epoch,
+                    &self.snapshot_pins,
+                    &self.commit_clock,
+                );
+            return Ok(TxSnapshot::from_super_version(read_view, sv, pin));
+        }
+
         let table_meta = self.current_table_meta();
-        let manifest_snapshot = self
+        let mut last_pre = None;
+        let mut last_loaded = None;
+        for _ in 0..MAX_DIRECT_SNAPSHOT_RETRIES {
+            let pre = self
+                .super_version_hub
+                .pre_direct_load_state(&self.commit_clock);
+            let loaded = self
+                .manifest
+                .snapshot_latest_with_fallback(self.manifest_table, &table_meta)
+                .await?;
+            if let Some((sv, pin, read_view)) = self.super_version_hub.try_capture_direct_with_pin(
+                pre.publish_seq,
+                Arc::clone(&loaded),
+                &self.snapshot_pins,
+                &self.commit_clock,
+            ) {
+                return Ok(TxSnapshot::from_super_version(read_view, sv, pin));
+            }
+            last_pre = Some(pre);
+            last_loaded = Some(loaded);
+        }
+
+        if let (Some(pre), Some(loaded)) = (last_pre, last_loaded) {
+            let (sv, pin, read_view) = self.super_version_hub.capture_direct_fallback_with_pin(
+                pre,
+                loaded,
+                &self.snapshot_pins,
+            );
+            return Ok(TxSnapshot::from_super_version(read_view, sv, pin));
+        }
+
+        let pre = self
+            .super_version_hub
+            .pre_direct_load_state(&self.commit_clock);
+        let loaded = self
             .manifest
             .snapshot_latest_with_fallback(self.manifest_table, &table_meta)
             .await?;
-        let manifest_pin = self.snapshot_pin_for_manifest(&manifest_snapshot);
-        let next_ts = self.commit_clock.peek();
-        let read_ts = next_ts.saturating_sub(1);
-        let read_view = ReadView::new(read_ts);
-        Ok(TxSnapshot::from_table_snapshot(
-            read_view,
-            manifest_snapshot,
-            manifest_pin,
-        ))
+        let (sv, pin, read_view) = self.super_version_hub.capture_direct_fallback_with_pin(
+            pre,
+            loaded,
+            &self.snapshot_pins,
+        );
+        Ok(TxSnapshot::from_super_version(read_view, sv, pin))
+    }
+
+    /// Explicitly reload the latest manifest snapshot from storage and advance cached metadata.
+    pub(crate) async fn refresh_manifest_snapshot(&self) -> Result<(), SnapshotError> {
+        let table_meta = self.current_table_meta();
+        let (snapshot, cache_epoch) = self
+            .manifest
+            .refresh_snapshot_with_fallback_and_epoch(self.manifest_table, &table_meta)
+            .await?;
+        self.super_version_hub.publish_manifest_update(
+            Some(Arc::clone(&snapshot)),
+            cache_epoch,
+            self.manifest.is_cached(),
+        );
+        let mut meta_guard = self.table_meta.write();
+        if snapshot._table_meta.schema_version >= meta_guard.schema_version {
+            *meta_guard = snapshot._table_meta.clone();
+        }
+        Ok(())
     }
 
     /// Open a read-only snapshot pinned to a specific historical timestamp.
@@ -1347,10 +1498,11 @@ where
         // Find the version at or before the requested timestamp (versions are newest-first)
         let target_version = versions.iter().find(|v| v.commit_timestamp <= timestamp);
 
-        let (manifest_snapshot, manifest_pin) = if let Some(version) = target_version {
+        if let Some(version) = target_version {
             // Pin the target manifest timestamp before loading its snapshot, so SST GC sees the
             // version as protected during the in-flight load.
             let manifest_pin = Some(self.pin_snapshot_version(version.commit_timestamp));
+            let (sv_num, mem, immutables) = self.super_version_hub.capture_historical_inmem();
             let manifest_snapshot = self
                 .manifest
                 .snapshot_at_version(self.manifest_table, version.commit_timestamp)
@@ -1362,17 +1514,26 @@ where
                     .map(|snapshot_version| snapshot_version.commit_timestamp()),
                 Some(version.commit_timestamp)
             );
-            (manifest_snapshot, manifest_pin)
+            let sv = Arc::new(SuperVersion::new(
+                sv_num,
+                mem,
+                immutables,
+                manifest_snapshot,
+            ));
+            Ok(TxSnapshot::from_super_version(
+                ReadView::new(timestamp),
+                sv,
+                manifest_pin,
+            ))
         } else if versions.is_empty() {
             // No committed manifest versions exist yet, so only the current in-memory/head view can
             // answer the request.
-            let table_meta = self.current_table_meta();
-            let manifest_snapshot = self
-                .manifest
-                .snapshot_latest_with_fallback(self.manifest_table, &table_meta)
-                .await?;
-            let manifest_pin = self.snapshot_pin_for_manifest(&manifest_snapshot);
-            (manifest_snapshot, manifest_pin)
+            let latest = self.begin_snapshot().await?;
+            Ok(TxSnapshot::from_super_version(
+                ReadView::new(timestamp),
+                Arc::clone(latest.super_version()),
+                latest.manifest_pin(),
+            ))
         } else {
             return Err(ManifestError::VersionUnavailable {
                 requested: timestamp,
@@ -1384,14 +1545,7 @@ where
                     ))?,
             }
             .into());
-        };
-
-        let read_view = ReadView::new(timestamp);
-        Ok(TxSnapshot::from_table_snapshot(
-            read_view,
-            manifest_snapshot,
-            manifest_pin,
-        ))
+        }
     }
 
     /// List committed versions of the database, ordered newest-first.
@@ -1421,22 +1575,28 @@ where
                 .manifest
                 .snapshot_latest_with_fallback(self.manifest_table, &table_meta)
                 .await?;
-            if let Some(latest) = snapshot.latest_version {
-                states.push(latest);
+            if let Some(latest) = snapshot.latest_version.as_ref() {
+                states.push(latest.clone());
             }
         }
 
         Ok(states.into_iter().map(version_from_state).collect())
     }
 
+    /// Reserve the next commit timestamp and track it in-flight until published.
+    pub(crate) fn begin_commit(&self) -> CommitLease<'_> {
+        self.commit_clock.begin_commit()
+    }
+
     /// Allocate the next commit timestamp for WAL/autocommit flows.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn next_commit_ts(&self) -> Timestamp {
         self.commit_clock.alloc()
     }
 
     /// Number of immutable segments attached to this DB (oldest..newest).
     pub(crate) fn num_immutable_segments(&self) -> usize {
-        self.seal_state_lock().immutables.len()
+        self.super_version_hub.num_immutables()
     }
 
     async fn l0_stats_from_manifest(&self) -> Result<L0Stats, ManifestError> {
@@ -1445,7 +1605,7 @@ where
             .manifest
             .snapshot_latest_with_fallback(self.manifest_table, &table_meta)
             .await?;
-        let Some(version) = snapshot.latest_version else {
+        let Some(version) = snapshot.latest_version.as_ref() else {
             return Ok(L0Stats {
                 file_count: 0,
                 total_bytes: Some(0),
@@ -1643,12 +1803,10 @@ where
         descriptor: SsTableDescriptor,
     ) -> Result<SsTable, SsTableError> {
         let _guard = self.flush_lock.lock().await;
-        let (immutables_snapshot, flush_count) = {
-            let seal_read = self.seal_state_lock();
-            if seal_read.immutables.is_empty() {
-                return Err(SsTableError::NoImmutableSegments);
-            }
-            (seal_read.immutables.clone(), seal_read.immutables.len())
+        let Some((immutables_snapshot, flush_count)) =
+            self.super_version_hub.immutables_for_flush()
+        else {
+            return Err(SsTableError::NoImmutableSegments);
         };
         let mut builder = SsTableBuilder::new(config, descriptor);
         for seg in &immutables_snapshot {
@@ -1723,29 +1881,20 @@ where
                 if let Some(refs) = wal_refs {
                     edits.push(VersionEdit::SetWalSegments { segments: refs });
                 }
-                self.manifest
-                    .apply_version_edits(self.manifest_table, &edits)
+                let (_, committed_manifest, cache_epoch) = self
+                    .manifest
+                    .apply_version_edits_with_snapshot(self.manifest_table, &edits)
                     .await?;
 
-                self.prune_wal_segments_below_floor().await;
+                self.super_version_hub.complete_flush(
+                    flush_count,
+                    committed_manifest,
+                    cache_epoch,
+                    self.manifest.is_cached(),
+                    self.executor.now(),
+                );
 
-                // Only remove the segments we actually flushed (the first `flush_count`).
-                // New segments may have been appended concurrently; those must be preserved.
-                let mut seal = self.seal_state_lock();
-                let actual_len = seal.immutables.len();
-                if actual_len >= flush_count {
-                    seal.immutables.drain(0..flush_count);
-                } else {
-                    // Defensive: should not happen, but clear if state is inconsistent.
-                    seal.immutables.clear();
-                }
-                let wal_ranges_len = seal.immutable_wal_ranges.len();
-                if wal_ranges_len >= flush_count {
-                    seal.immutable_wal_ranges.drain(0..flush_count);
-                } else {
-                    seal.immutable_wal_ranges.clear();
-                }
-                seal.last_seal_at = Some(self.executor.now());
+                self.prune_wal_segments_below_floor().await;
                 self.kick_compaction_worker();
                 Ok(table)
             }

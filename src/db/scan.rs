@@ -31,7 +31,7 @@ use crate::{
         immutable::{self, ImmutableSegment, memtable::ImmutableVisibleEntry},
         mutable::memtable::DynRowScanEntry,
     },
-    key::{KeyOwned, KeyRow},
+    key::KeyOwned,
     mode::{find_matching_field_index, fingerprint_schema, schema_projection_indices},
     mutation::DynMutation,
     mvcc::{MVCC_COMMIT_COL, Timestamp},
@@ -210,28 +210,39 @@ impl TxSnapshot {
         let split = split_predicate_for_row_filter(predicate, &predicate_scan_schema);
         let mut pushdown_predicate = split.pushdown;
         let mut residual_predicate = split.residual;
-        let read_ts = self.read_view().read_ts();
+        let read_view = self.read_view();
+        let read_ts = read_view.read_ts();
+        let skip_inmem = read_view.skip_inmem();
         let key_schema = db.extractor().key_schema();
         let key_bounds = key_bounds_for_predicate(predicate, &key_schema);
         let key_range = key_range_for_predicate(predicate, &key_schema);
-        let (immutable_indexes, immutable_row_sets) = {
-            let seal = db.seal_state_lock();
+        let sv = self.super_version();
+        let (immutable_indexes, immutable_segments, immutable_row_sets) = if skip_inmem {
+            (Vec::new(), Vec::new(), Vec::new())
+        } else {
+            let immutables = sv.immutables();
             let prune_input: Vec<&ImmutableSegment> =
-                seal.immutables.iter().map(|arc| arc.as_ref()).collect();
+                immutables.iter().map(|arc| arc.as_ref()).collect();
             let indexes = immutable::prune_segments(&prune_input, key_bounds.as_ref(), read_ts);
-            let row_sets = indexes
+            let segments: Vec<Arc<ImmutableSegment>> = indexes
                 .iter()
-                .filter_map(|idx| seal.immutables.get(*idx))
+                .filter_map(|idx| immutables.get(*idx).cloned())
+                .collect();
+            let row_sets = segments
+                .iter()
                 .map(|segment| RowSet::all(segment.entry_count()))
                 .collect();
-            (indexes, row_sets)
+            (indexes, segments, row_sets)
         };
-        let mutable_row_set = {
-            let row_count = db.mem.row_count();
+        let mutable_row_set = if skip_inmem {
+            RowSet::all(0)
+        } else {
+            let mem = sv.mem();
+            let row_count = mem.row_count();
             if row_count == 0 {
                 RowSet::all(0)
             } else {
-                let (min_key, max_key) = db.mem.key_bounds();
+                let (min_key, max_key) = mem.key_bounds();
                 let mut keep = true;
                 if let (Some(min_key), Some(max_key)) = (min_key.as_ref(), max_key.as_ref())
                     && let Some(bounds) = key_bounds.as_ref()
@@ -240,7 +251,7 @@ impl TxSnapshot {
                     keep = false;
                 }
                 if keep
-                    && let Some((min_commit_ts, _)) = db.mem.commit_ts_bounds()
+                    && let Some((min_commit_ts, _)) = mem.commit_ts_bounds()
                     && min_commit_ts > read_ts
                 {
                     keep = false;
@@ -261,7 +272,7 @@ impl TxSnapshot {
             pruner_cache: db.pruner_cache(),
             executor: executor.clone(),
         };
-        let has_non_sst = !mutable_row_set.is_empty() || !immutable_indexes.is_empty();
+        let has_non_sst = !mutable_row_set.is_empty() || !immutable_segments.is_empty();
         let non_sst_residual = if force_predicate_columns && !matches!(predicate, Expr::True) {
             Some(predicate.clone())
         } else if has_non_sst {
@@ -272,8 +283,8 @@ impl TxSnapshot {
         residual_predicate = combine_predicates_with_and(residual_predicate, non_sst_residual);
         let mut sst_selections = Vec::new();
         let mut sst_requires_full_residual = false;
-        for entry in self
-            .table_snapshot()
+        for entry in sv
+            .manifest()
             .latest_version
             .as_ref()
             .map(|v| v.ssts())
@@ -354,6 +365,7 @@ impl TxSnapshot {
         Ok(ScanPlan {
             pushdown_predicate,
             immutable_indexes,
+            immutable_segments,
             mutable_row_set,
             immutable_row_sets,
             mutable_selection: key_range
@@ -369,7 +381,8 @@ impl TxSnapshot {
             scan_schema,
             limit,
             read_ts,
-            _snapshot: self.table_snapshot().clone(),
+            super_version: Arc::clone(sv),
+            _manifest_pin: self.manifest_pin(),
         })
     }
 }
@@ -751,6 +764,8 @@ where
         let ScanPlan {
             residual_predicate,
             limit,
+            super_version,
+            _manifest_pin,
             ..
         } = plan;
         let needs_post_filter = residual_predicate.is_some();
@@ -772,7 +787,10 @@ where
         )
         .map_err(crate::db::DBError::from)?;
 
-        let mapped = package.map(|result| result.map_err(crate::db::DBError::from));
+        let mapped = package.map(move |result| {
+            let _keep = (&super_version, &_manifest_pin);
+            result.map_err(crate::db::DBError::from)
+        });
         Ok(Box::pin(mapped)
             as Pin<
                 Box<dyn Stream<Item = Result<RecordBatch, crate::db::DBError>> + 'a>,
@@ -793,13 +811,13 @@ where
         let key_schema = self.extractor().key_schema();
         if !plan.mutable_row_set.is_empty() {
             let mutable_scan = match &plan.mutable_selection {
-                ScanSelection::AllRows | ScanSelection::Sst(_) => OwnedMutableScan::from_guard(
-                    self.mem.read(),
+                ScanSelection::AllRows | ScanSelection::Sst(_) => OwnedMutableScan::from_arc(
+                    Arc::clone(plan.super_version.mem()),
                     Some(Arc::clone(&scan_schema)),
                     plan.read_ts,
                 )?,
-                ScanSelection::KeyRange(range) => OwnedMutableScan::from_guard_range(
-                    self.mem.read(),
+                ScanSelection::KeyRange(range) => OwnedMutableScan::from_arc_range(
+                    Arc::clone(plan.super_version.mem()),
                     Some(Arc::clone(&scan_schema)),
                     plan.read_ts,
                     range.start.clone(),
@@ -809,22 +827,15 @@ where
             streams.push(ScanStream::from(mutable_scan));
         }
 
-        let immutables: Vec<Arc<ImmutableSegment>> = {
-            let seal = self.seal_state_lock();
-            plan.immutable_indexes
-                .iter()
-                .filter_map(|idx| seal.immutables.get(*idx).cloned())
-                .collect()
-        };
-        for segment in immutables {
+        for segment in &plan.immutable_segments {
             let owned = match &plan.immutable_selection {
                 ScanSelection::AllRows | ScanSelection::Sst(_) => OwnedImmutableScan::from_arc(
-                    Arc::clone(&segment),
+                    Arc::clone(segment),
                     Some(Arc::clone(&scan_schema)),
                     plan.read_ts,
                 )?,
                 ScanSelection::KeyRange(range) => OwnedImmutableScan::from_arc_range(
-                    Arc::clone(&segment),
+                    Arc::clone(segment),
                     Some(Arc::clone(&scan_schema)),
                     plan.read_ts,
                     range.start.clone(),
@@ -1100,91 +1111,15 @@ where
         Ok(runs)
     }
 
-    pub(crate) fn scan_immutable_rows_at(
-        &self,
-        read_ts: Timestamp,
-    ) -> Result<Vec<(KeyRow, DynRow)>, KeyExtractError> {
-        let mut rows = Vec::new();
-        let segments = self.seal_state_lock().immutables.clone();
-        for segment in segments {
-            let scan = segment.scan_visible(None, read_ts)?;
-            for result in scan {
-                match result {
-                    Ok(ImmutableVisibleEntry::Row(key_view, row_raw)) => {
-                        let row = row_raw.into_owned().map_err(|err| {
-                            KeyExtractError::Arrow(arrow_schema::ArrowError::ComputeError(
-                                err.to_string(),
-                            ))
-                        })?;
-                        let (key_row, _) = key_view.into_parts();
-                        rows.push((key_row, row));
-                    }
-                    Ok(ImmutableVisibleEntry::Tombstone(_)) => {}
-                    Err(err) => return Err(KeyExtractError::from(err)),
-                }
-            }
-        }
-        Ok(rows)
-    }
-
-    pub(crate) fn scan_mutable_rows_at(
-        &self,
-        read_ts: Timestamp,
-    ) -> Result<Vec<(KeyRow, DynRow)>, KeyExtractError> {
-        let mut rows = Vec::new();
-        let mem = self.mem.read();
-        let scan = mem.scan_visible(None, read_ts)?;
-        for entry in scan {
-            match entry {
-                Ok(DynRowScanEntry::Row(key_view, row_raw)) => {
-                    let row = row_raw.into_owned().map_err(|err| {
-                        KeyExtractError::Arrow(arrow_schema::ArrowError::ComputeError(
-                            err.to_string(),
-                        ))
-                    })?;
-                    let (key_row, _) = key_view.into_parts();
-                    rows.push((key_row, row));
-                }
-                Ok(DynRowScanEntry::Tombstone(_)) => {}
-                Err(err) => return Err(KeyExtractError::from(err)),
-            }
-        }
-        Ok(rows)
-    }
-
     /// Begin building a scan query with fluent API.
     #[cfg(test)]
     pub fn scan(&self) -> ScanBuilder<'_, FS, E> {
         ScanBuilder::new(self)
     }
 
-    #[inline]
-    pub(crate) fn mutable_mem(&self) -> &crate::inmem::mutable::memtable::DynMem {
-        &self.mem
-    }
-
-    pub(crate) fn immutable_segments_by_indexes(
-        &self,
-        indexes: &[usize],
-    ) -> Vec<Arc<ImmutableSegment>> {
-        let seal = self.seal_state_lock();
-        indexes
-            .iter()
-            .filter_map(|idx| seal.immutables.get(*idx).cloned())
-            .collect()
-    }
-
-    pub(crate) fn clone_immutable_segments(&self) -> Vec<Arc<ImmutableSegment>> {
-        self.seal_state_lock().immutables.clone()
-    }
-
     #[cfg(test)]
     pub(crate) fn seal_mutable_to_immutable_for_test(&self) -> Result<(), KeyExtractError> {
-        if let Some(seg) = self.mem.seal_now()? {
-            let range = self.take_mutable_wal_range();
-            self.add_immutable(seg, range);
-        }
-        Ok(())
+        self.seal_active_mem(None, false).map(|_| ())
     }
 
     #[cfg(test)]
@@ -1208,6 +1143,51 @@ where
         )
         .await
     }
+}
+
+pub(crate) fn scan_super_version_inmem_rows_at(
+    sv: &crate::db::SuperVersion,
+    read_ts: Timestamp,
+) -> Result<BTreeMap<KeyOwned, DynRow>, KeyExtractError> {
+    let mut out = BTreeMap::new();
+    {
+        let mem = sv.mem().read();
+        let scan = mem.scan_visible(None, read_ts)?;
+        for entry in scan {
+            match entry {
+                Ok(DynRowScanEntry::Row(key_view, row_raw)) => {
+                    let row = row_raw.into_owned().map_err(|err| {
+                        KeyExtractError::Arrow(arrow_schema::ArrowError::ComputeError(
+                            err.to_string(),
+                        ))
+                    })?;
+                    let (key_row, _) = key_view.into_parts();
+                    out.insert(key_row.to_owned(), row);
+                }
+                Ok(DynRowScanEntry::Tombstone(_)) => {}
+                Err(err) => return Err(KeyExtractError::from(err)),
+            }
+        }
+    }
+    for segment in sv.immutables().iter().rev() {
+        let scan = segment.scan_visible(None, read_ts)?;
+        for result in scan {
+            match result {
+                Ok(ImmutableVisibleEntry::Row(key_view, row_raw)) => {
+                    let row = row_raw.into_owned().map_err(|err| {
+                        KeyExtractError::Arrow(arrow_schema::ArrowError::ComputeError(
+                            err.to_string(),
+                        ))
+                    })?;
+                    let (key_row, _) = key_view.into_parts();
+                    out.entry(key_row.to_owned()).or_insert(row);
+                }
+                Ok(ImmutableVisibleEntry::Tombstone(_)) => {}
+                Err(err) => return Err(KeyExtractError::from(err)),
+            }
+        }
+    }
+    Ok(out)
 }
 
 impl<FS, E> super::DB<FS, E>
@@ -1556,6 +1536,8 @@ where
     let ScanPlan {
         residual_predicate,
         limit,
+        super_version,
+        _manifest_pin,
         ..
     } = plan;
     let needs_post_filter = residual_predicate.is_some();
@@ -1582,7 +1564,10 @@ where
     .map_err(crate::db::DBError::from)?;
     profile.package_init_ns = duration_ns_u64(package_started.elapsed());
 
-    let mapped = package.map(|result| result.map_err(crate::db::DBError::from));
+    let mapped = package.map(move |result| {
+        let _keep = (&super_version, &_manifest_pin);
+        result.map_err(crate::db::DBError::from)
+    });
     Ok((
         Box::pin(mapped)
             as Pin<Box<dyn Stream<Item = Result<RecordBatch, crate::db::DBError>> + 'a>>,

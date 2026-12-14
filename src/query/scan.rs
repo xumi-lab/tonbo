@@ -15,9 +15,11 @@ use parquet::{
 use thiserror::Error;
 
 use crate::{
+    db::{SnapshotPinGuard, SuperVersion},
     extractor::KeyExtractError,
+    inmem::immutable::ImmutableSegment,
     key::KeyOwned,
-    manifest::{SstEntry, TableSnapshot},
+    manifest::SstEntry,
     mode::find_matching_field_index,
     mvcc::Timestamp,
     query::{Expr, KeyPredicateValue, ScalarValue},
@@ -444,6 +446,7 @@ impl<'a> Iterator for RowSetIter<'a> {
 pub(crate) struct ScanPlan {
     pub(crate) pushdown_predicate: Option<Expr>,
     pub(crate) immutable_indexes: Vec<usize>,
+    pub(crate) immutable_segments: Vec<Arc<ImmutableSegment>>,
     pub(crate) mutable_row_set: RowSet,
     pub(crate) immutable_row_sets: Vec<RowSet>,
     pub(crate) mutable_selection: ScanSelection,
@@ -455,7 +458,8 @@ pub(crate) struct ScanPlan {
     pub(crate) limit: Option<usize>,
     pub(crate) read_ts: Timestamp,
 
-    pub(crate) _snapshot: TableSnapshot,
+    pub(crate) super_version: Arc<SuperVersion>,
+    pub(crate) _manifest_pin: Option<SnapshotPinGuard>,
 }
 
 pub(crate) fn projection_with_predicate(

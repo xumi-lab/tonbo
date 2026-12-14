@@ -27,8 +27,8 @@ use crate::{
     extractor::{KeyExtractError, KeyProjection, projection_for_columns},
     id::FileIdGenerator,
     manifest::{
-        ManifestError, ManifestFs, TableMeta, TonboManifest, VersionState,
-        bootstrap::{ensure_manifest_dirs, init_fs_manifest},
+        ManifestError, ManifestFs, ManifestReadPolicy, TableMeta, TonboManifest, VersionState,
+        bootstrap::{ensure_manifest_dirs, init_fs_manifest_with_policy},
     },
     mode::{DynModeConfig, table_definition},
     ondisk::sstable::SsTableConfig,
@@ -446,6 +446,7 @@ pub struct DbBuilder<S = Unconfigured> {
     minor_compaction: Option<MinorCompactionOptions>,
     seal_policy: Option<Arc<dyn crate::inmem::policy::SealPolicy + Send + Sync>>,
     sst_write_options: SstWriteOptions,
+    manifest_read_policy: ManifestReadPolicy,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -784,7 +785,11 @@ impl<'a, FS> ManifestBootstrap<'a, FS> {
         Self { layout }
     }
 
-    async fn init_manifest<E>(&self, executor: E) -> Result<TonboManifest<FS, E>, DbBuildError>
+    async fn init_manifest_with_policy<E>(
+        &self,
+        executor: E,
+        read_policy: ManifestReadPolicy,
+    ) -> Result<TonboManifest<FS, E>, DbBuildError>
     where
         FS: ManifestFs<E>,
         E: Executor + Timer + Clone + 'static,
@@ -794,10 +799,11 @@ impl<'a, FS> ManifestBootstrap<'a, FS> {
         LeaseStoreImpl<FS, E>: fusio_manifest::LeaseStore,
         <FS as fusio::fs::Fs>::File: fusio::durability::FileCommit,
     {
-        init_fs_manifest(
+        init_fs_manifest_with_policy(
             Arc::as_ref(&self.layout.fs).clone(),
             self.layout.root(),
             executor,
+            read_policy,
         )
         .await
         .map_err(DbBuildError::Manifest)
@@ -812,6 +818,7 @@ impl DbBuilder<Unconfigured> {
             minor_compaction: Some(MinorCompactionOptions::default()),
             seal_policy: None,
             sst_write_options: SstWriteOptions::default(),
+            manifest_read_policy: ManifestReadPolicy::default(),
         }
     }
 
@@ -834,6 +841,7 @@ impl DbBuilder<Unconfigured> {
             minor_compaction: self.minor_compaction,
             seal_policy: self.seal_policy,
             sst_write_options: self.sst_write_options,
+            manifest_read_policy: self.manifest_read_policy,
         })
     }
 
@@ -876,6 +884,7 @@ impl DbBuilder<Unconfigured> {
             minor_compaction: self.minor_compaction,
             seal_policy: self.seal_policy,
             sst_write_options: self.sst_write_options,
+            manifest_read_policy: self.manifest_read_policy,
         })
     }
 
@@ -895,6 +904,7 @@ impl DbBuilder<Unconfigured> {
             minor_compaction: self.minor_compaction,
             seal_policy: self.seal_policy,
             sst_write_options: self.sst_write_options,
+            manifest_read_policy: self.manifest_read_policy,
         })
     }
 
@@ -918,6 +928,7 @@ impl DbBuilder<Unconfigured> {
             minor_compaction: self.minor_compaction,
             seal_policy: self.seal_policy,
             sst_write_options: self.sst_write_options,
+            manifest_read_policy: self.manifest_read_policy,
         })
     }
 
@@ -1123,6 +1134,7 @@ where
             minor_compaction,
             seal_policy,
             sst_write_options,
+            manifest_read_policy,
         } = self;
         let manifest_init = ManifestBootstrap::new(&layout);
         let file_ids = FileIdGenerator::default();
@@ -1137,7 +1149,7 @@ where
         let (schema, delete_schema, commit_ack_mode, mem) =
             mode_config.build().map_err(DbBuildError::Mode)?;
         let manifest = manifest_init
-            .init_manifest(executor.as_ref().clone())
+            .init_manifest_with_policy(executor.as_ref().clone(), manifest_read_policy)
             .await?;
         let table_meta = manifest
             .register_table(&file_ids, &table_definition)
@@ -1279,6 +1291,18 @@ impl<S> DbBuilder<S> {
     #[must_use]
     pub fn with_sst_data_page_row_count_limit(mut self, rows: usize) -> Self {
         self.sst_write_options.data_page_row_count_limit = Some(rows.max(1));
+        self
+    }
+
+    /// Configure the manifest read policy used when opening read snapshots.
+    ///
+    /// Defaults to [`ManifestReadPolicy::Direct`]. Single-writer embedded deployments (for
+    /// example, local databases guarded by an exclusive lock file) can select
+    /// [`ManifestReadPolicy::SingleWriterCached`] to avoid creating and deleting manifest lease
+    /// files on every snapshot read.
+    #[must_use]
+    pub fn manifest_read_policy(mut self, policy: ManifestReadPolicy) -> Self {
+        self.manifest_read_policy = policy;
         self
     }
 }
@@ -1786,6 +1810,7 @@ where
             minor_compaction,
             seal_policy,
             sst_write_options,
+            manifest_read_policy,
         } = self;
         state.prepare().await?;
         let layout = state.layout()?;
@@ -1804,7 +1829,7 @@ where
             let table_definition = table_definition(&mode_config, &table_name);
             let file_ids = FileIdGenerator::default();
             let manifest = manifest_init
-                .init_manifest(executor.as_ref().clone())
+                .init_manifest_with_policy(executor.as_ref().clone(), manifest_read_policy)
                 .await?;
             let table_meta = manifest
                 .register_table(&file_ids, &table_definition)
@@ -1905,6 +1930,7 @@ where
                 minor_compaction,
                 seal_policy,
                 sst_write_options,
+                manifest_read_policy,
             }
             .build_with_layout(executor, layout)
             .await

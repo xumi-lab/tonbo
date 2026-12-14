@@ -35,7 +35,7 @@ use crate::{
         planner::{CompactionPlanner, CompactionTask},
         scheduler::{CompactionScheduleError, CompactionScheduler, ScheduledCompaction},
     },
-    db::{CasBackoffConfig, CascadeConfig, SnapshotPinRegistry},
+    db::{CasBackoffConfig, CascadeConfig, SnapshotPinRegistry, SuperVersionHub},
     manifest::{
         GcSstRef, ManifestError, ManifestFs, ManifestResult, TableId, TonboManifest, WalSegmentRef,
     },
@@ -143,6 +143,7 @@ where
     sst_fs: Arc<dyn DynFs>,
     sst_root: Path,
     snapshot_pins: Arc<SnapshotPinRegistry>,
+    super_version_hub: Arc<SuperVersionHub>,
     compaction_metrics: Option<Arc<CompactionMetrics>>,
 }
 
@@ -196,6 +197,7 @@ where
         sst_fs: Arc<dyn DynFs>,
         sst_root: Path,
         snapshot_pins: Arc<SnapshotPinRegistry>,
+        super_version_hub: Arc<SuperVersionHub>,
         compaction_metrics: Option<Arc<CompactionMetrics>>,
     ) -> Self {
         Self {
@@ -208,6 +210,7 @@ where
             sst_fs,
             sst_root,
             snapshot_pins,
+            super_version_hub,
             compaction_metrics,
         }
     }
@@ -573,8 +576,8 @@ where
         P: CompactionPlanner,
     {
         let snapshot = self.manifest.snapshot_latest(self.table_id).await?;
-        let version = match snapshot.latest_version {
-            Some(ref state) => state,
+        let version = match snapshot.latest_version.as_ref() {
+            Some(state) => state,
             None => return Ok(None),
         };
         Ok(orchestrator::plan_from_version(planner, version))
@@ -590,8 +593,8 @@ where
         P: CompactionPlanner,
     {
         let snapshot = self.manifest.snapshot_latest(self.table_id).await?;
-        let version = match snapshot.latest_version {
-            Some(ref state) => state,
+        let version = match snapshot.latest_version.as_ref() {
+            Some(state) => state,
             None => return Ok(None),
         };
         Ok(orchestrator::plan_from_version_with_min_level(
@@ -801,8 +804,8 @@ where
                 .snapshot_latest(self.table_id)
                 .await
                 .map_err(CompactionError::Manifest)?;
-            let version = match snapshot.latest_version {
-                Some(ref state) => state,
+            let version = match snapshot.latest_version.as_ref() {
+                Some(state) => state,
                 None => return Ok(None),
             };
             let expected_head = snapshot.head.last_manifest_txn;
@@ -904,10 +907,15 @@ where
             );
             match self
                 .manifest
-                .apply_version_edits_cas(self.table_id, expected_head, &edits)
+                .apply_version_edits_cas_with_snapshot(self.table_id, expected_head, &edits)
                 .await
             {
-                Ok(_) => {
+                Ok((_, committed_snapshot, cache_epoch)) => {
+                    self.super_version_hub.publish_manifest_update(
+                        committed_snapshot,
+                        cache_epoch,
+                        self.manifest.is_cached(),
+                    );
                     self.prune_wal_below_floor().await;
                     if let Some(plan) = gc_plan {
                         // Compaction only stages GC candidates here. Any future SST sweeper must
@@ -1034,8 +1042,8 @@ where
                 .snapshot_latest(self.table_id)
                 .await
                 .map_err(CompactionError::Manifest)?;
-            let version = match snapshot.latest_version {
-                Some(ref state) => state,
+            let version = match snapshot.latest_version.as_ref() {
+                Some(state) => state,
                 None => return Ok(None),
             };
 
@@ -1139,10 +1147,15 @@ where
             );
             match self
                 .manifest
-                .apply_version_edits_cas(self.table_id, expected_head, &edits)
+                .apply_version_edits_cas_with_snapshot(self.table_id, expected_head, &edits)
                 .await
             {
-                Ok(_) => {
+                Ok((_, committed_snapshot, cache_epoch)) => {
+                    self.super_version_hub.publish_manifest_update(
+                        committed_snapshot,
+                        cache_epoch,
+                        self.manifest.is_cached(),
+                    );
                     self.prune_wal_below_floor().await;
                     if let Some(plan) = gc_plan {
                         // Compaction only stages GC candidates here. Any future SST sweeper must

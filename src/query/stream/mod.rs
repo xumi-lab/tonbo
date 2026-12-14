@@ -24,7 +24,7 @@ use crate::{
     extractor::KeyExtractError,
     inmem::{
         immutable::memtable::{ImmutableMemTable, ImmutableVisibleEntry, ImmutableVisibleScan},
-        mutable::memtable::{DynMemReadGuard, DynRowScan, DynRowScanEntry},
+        mutable::memtable::{DynMem, DynMemReadGuard, DynRowScan, DynRowScanEntry},
     },
     key::{KeyOwned, KeyRow, KeyTsOwned, KeyTsViewRaw},
     mvcc::Timestamp,
@@ -60,9 +60,52 @@ pub(crate) enum SourcePriority {
 pub(crate) struct OwnedMutableScan<'t> {
     inner: DynRowScan<'t>,
     _guard: Option<DynMemReadGuard<'t>>,
+    _keep: Option<Arc<DynMem>>,
 }
 
 impl<'t> OwnedMutableScan<'t> {
+    pub(crate) fn from_arc(
+        mem: Arc<DynMem>,
+        projection_schema: Option<SchemaRef>,
+        read_ts: Timestamp,
+    ) -> Result<Self, KeyExtractError> {
+        // SAFETY: `guard` borrows from `mem`, whose heap allocation outlives `guard` because
+        // fields drop in declaration order: `inner` -> `_guard` -> `_keep`.
+        let mem_ref: &'t DynMem = unsafe { &*Arc::as_ptr(&mem) };
+        let guard = mem_ref.read();
+        let inner = {
+            let scan = guard.scan_visible(projection_schema, read_ts)?;
+            unsafe { mem::transmute::<DynRowScan<'_>, DynRowScan<'t>>(scan) }
+        };
+        Ok(Self {
+            inner,
+            _guard: Some(guard),
+            _keep: Some(mem),
+        })
+    }
+
+    pub(crate) fn from_arc_range(
+        mem: Arc<DynMem>,
+        projection_schema: Option<SchemaRef>,
+        read_ts: Timestamp,
+        start: std::ops::Bound<KeyOwned>,
+        end: std::ops::Bound<KeyOwned>,
+    ) -> Result<Self, KeyExtractError> {
+        // SAFETY: `guard` borrows from `mem`, whose heap allocation outlives `guard` because
+        // fields drop in declaration order: `inner` -> `_guard` -> `_keep`.
+        let mem_ref: &'t DynMem = unsafe { &*Arc::as_ptr(&mem) };
+        let guard = mem_ref.read();
+        let inner = {
+            let scan = guard.scan_visible_in_range(projection_schema, read_ts, start, end)?;
+            unsafe { mem::transmute::<DynRowScan<'_>, DynRowScan<'t>>(scan) }
+        };
+        Ok(Self {
+            inner,
+            _guard: Some(guard),
+            _keep: Some(mem),
+        })
+    }
+
     pub(crate) fn from_guard(
         guard: DynMemReadGuard<'t>,
         projection_schema: Option<SchemaRef>,
@@ -76,9 +119,11 @@ impl<'t> OwnedMutableScan<'t> {
         Ok(Self {
             inner,
             _guard: Some(guard),
+            _keep: None,
         })
     }
 
+    #[allow(dead_code)]
     pub(crate) fn from_guard_range(
         guard: DynMemReadGuard<'t>,
         projection_schema: Option<SchemaRef>,
@@ -94,6 +139,7 @@ impl<'t> OwnedMutableScan<'t> {
         Ok(Self {
             inner,
             _guard: Some(guard),
+            _keep: None,
         })
     }
 
@@ -101,6 +147,7 @@ impl<'t> OwnedMutableScan<'t> {
         Self {
             inner,
             _guard: None,
+            _keep: None,
         }
     }
 }
@@ -121,14 +168,14 @@ impl fmt::Debug for OwnedMutableScan<'_> {
 
 /// Iterator wrapper that keeps an immutable segment alive while streaming it.
 pub(crate) struct OwnedImmutableScan<'t> {
-    _keep: Arc<ImmutableMemTable>,
     inner: ImmutableVisibleScan<'t>,
+    _keep: Arc<ImmutableMemTable>,
 }
 
 impl<'t> OwnedImmutableScan<'t> {
     #[cfg(all(test, feature = "tokio"))]
     pub(crate) fn new(keep: Arc<ImmutableMemTable>, inner: ImmutableVisibleScan<'t>) -> Self {
-        Self { _keep: keep, inner }
+        Self { inner, _keep: keep }
     }
 
     pub(crate) fn from_arc(
@@ -138,12 +185,13 @@ impl<'t> OwnedImmutableScan<'t> {
     ) -> Result<Self, KeyExtractError> {
         let inner = {
             let scan = segment.scan_visible(projection_schema, read_ts)?;
-            // SAFETY: `scan` borrows from `segment`, which is kept alive by `_keep`.
+            // SAFETY: `scan` borrows from `segment`, which is kept alive by `_keep`
+            // (dropped after `inner` in declaration order).
             unsafe { mem::transmute::<ImmutableVisibleScan<'_>, ImmutableVisibleScan<'t>>(scan) }
         };
         Ok(Self {
-            _keep: Arc::clone(&segment),
             inner,
+            _keep: Arc::clone(&segment),
         })
     }
 
@@ -156,12 +204,13 @@ impl<'t> OwnedImmutableScan<'t> {
     ) -> Result<Self, KeyExtractError> {
         let inner = {
             let scan = segment.scan_visible_in_range(projection_schema, read_ts, start, end)?;
-            // SAFETY: `scan` borrows from `segment`, which is kept alive by `_keep`.
+            // SAFETY: `scan` borrows from `segment`, which is kept alive by `_keep`
+            // (dropped after `inner` in declaration order).
             unsafe { mem::transmute::<ImmutableVisibleScan<'_>, ImmutableVisibleScan<'t>>(scan) }
         };
         Ok(Self {
-            _keep: Arc::clone(&segment),
             inner,
+            _keep: Arc::clone(&segment),
         })
     }
 }

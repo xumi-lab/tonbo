@@ -1400,7 +1400,7 @@ where
     }
 
     let has_mutable = !plan.mutable_row_set.is_empty();
-    let has_immutables = !plan.immutable_indexes.is_empty();
+    let has_immutables = !plan.immutable_segments.is_empty();
     let has_ssts = !plan.sst_selections.is_empty();
     if !has_mutable && !has_immutables && !has_ssts {
         return Ok(Some(Vec::new()));
@@ -1416,7 +1416,7 @@ where
     };
 
     let mem_snap = if has_mutable {
-        let Some(snap) = db.mutable_mem().try_snapshot_vectorized() else {
+        let Some(snap) = plan.super_version.mem().try_snapshot_vectorized() else {
             return Ok(None);
         };
         Some(snap)
@@ -1449,11 +1449,7 @@ where
     }
 
     // ── General Multi-Source Vectorized Merge Path ──
-    let immutables: Vec<Arc<ImmutableSegment>> = if has_immutables {
-        db.immutable_segments_by_indexes(&plan.immutable_indexes)
-    } else {
-        Vec::new()
-    };
+    let immutables: &[Arc<ImmutableSegment>] = &plan.immutable_segments;
 
     let sst_runs = if has_ssts {
         db.collect_sst_vectorized_runs(plan, &exec_scan_schema)
@@ -2567,27 +2563,34 @@ where
         Vec::new()
     };
 
-    let immutables: Vec<Arc<ImmutableSegment>> = db
-        .clone_immutable_segments()
-        .into_iter()
-        .filter(|seg| {
-            if seg.entry_count() == 0 {
-                return false;
-            }
-            if let Some((min_ts, _)) = seg.commit_ts_bounds()
-                && min_ts > read_ts
-            {
-                return false;
-            }
-            if let (Some(min_k), Some(max_k)) = (seg.min_key(), seg.max_key()) {
-                return overlaps_envelope(&min_k, &max_k);
-            }
-            true
-        })
-        .collect();
+    let skip_inmem = snapshot.read_view().skip_inmem();
+    let sv = snapshot.super_version();
+    let immutables: Vec<Arc<ImmutableSegment>> = if skip_inmem {
+        Vec::new()
+    } else {
+        sv.immutables()
+            .iter()
+            .filter(|seg| {
+                if seg.entry_count() == 0 {
+                    return false;
+                }
+                if let Some((min_ts, _)) = seg.commit_ts_bounds()
+                    && min_ts > read_ts
+                {
+                    return false;
+                }
+                if let (Some(min_k), Some(max_k)) = (seg.min_key(), seg.max_key()) {
+                    return overlaps_envelope(&min_k, &max_k);
+                }
+                true
+            })
+            .cloned()
+            .collect()
+    };
 
-    let mem_ref = db.mutable_mem();
-    let has_mutable = mem_ref.row_count() > 0
+    let mem_ref = sv.mem();
+    let has_mutable = !skip_inmem
+        && mem_ref.row_count() > 0
         && mem_ref
             .commit_ts_bounds()
             .is_none_or(|(min_ts, _)| min_ts <= read_ts)

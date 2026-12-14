@@ -53,6 +53,7 @@ where
             Arc::clone(&self.fs),
             self.sst_root.clone(),
             Arc::clone(&self.snapshot_pins),
+            Arc::clone(&self.super_version_hub),
             self.compaction_metrics.clone(),
         )
     }

@@ -8,11 +8,14 @@ use arrow_schema::ArrowError;
 use arrow_select::take::take;
 use fusio::executor::{Executor, Instant, Timer};
 
+#[cfg(test)]
+use crate::inmem::immutable::ImmutableSegment;
 use crate::{
-    db::{DbInner, WritePathProfile},
+    db::{DbInner, SuperVersionHub, WritePathProfile},
     extractor::KeyExtractError,
     inmem::{
-        immutable::{ImmutableSegment, memtable::MVCC_COMMIT_COL},
+        immutable::memtable::MVCC_COMMIT_COL,
+        mutable::{DynMem, memtable::MemInsertFailure},
         policy::{SealDecision, StatsProvider},
     },
     key::KeyOwned,
@@ -88,15 +91,8 @@ where
     pub(crate) manifest_table: TableId,
     pub(crate) wal_config: Option<RuntimeWalConfig>,
     pub(crate) mutable_wal_range: Arc<Mutex<Option<WalFrameRange>>>,
+    pub(crate) super_version_hub: Arc<SuperVersionHub>,
     pub(crate) prev_live_floor: Option<u64>,
-}
-
-#[derive(Default)]
-#[allow(clippy::arc_with_non_send_sync)]
-pub(crate) struct SealState {
-    pub(crate) immutables: Vec<Arc<ImmutableSegment>>,
-    pub(crate) immutable_wal_ranges: Vec<Option<WalFrameRange>>,
-    pub(crate) last_seal_at: Option<Instant>,
 }
 
 type PendingWalTxns = HashMap<u64, PendingWalTxn>;
@@ -138,27 +134,72 @@ where
     E: Executor + Timer + Clone,
     <FS as fusio::fs::Fs>::File: fusio::durability::FileCommit,
 {
+    pub(crate) fn seal_active_mem(
+        &self,
+        expected_mem: Option<&Arc<DynMem>>,
+        record_last_seal: bool,
+    ) -> Result<bool, KeyExtractError> {
+        let _seal_op = self.seal_op_lock.lock();
+        let current_mem = self.active_mem();
+        if let Some(expected) = expected_mem
+            && !Arc::ptr_eq(&current_mem, expected)
+        {
+            return Ok(false);
+        }
+        let Some(sealed) = current_mem.freeze_and_build_immutable()? else {
+            return Ok(false);
+        };
+        let fresh_mem = Arc::new(current_mem.empty_like(self.current_schema()));
+        let wal_range = self.take_mutable_wal_range();
+        let seal_time = record_last_seal.then(|| self.executor.now());
+        let installed = self.super_version_hub.install_sealed_mem(
+            &current_mem,
+            fresh_mem,
+            Some(Arc::new(sealed)),
+            wal_range,
+            seal_time,
+        );
+        Ok(installed)
+    }
+
     pub(crate) fn insert_into_mutable(
         &self,
         batch: RecordBatch,
         commit_ts: Timestamp,
     ) -> Result<(), KeyExtractError> {
-        if let Some(sealed) = self.mem.insert_batch(batch, commit_ts)? {
-            let wal_range = self.take_mutable_wal_range();
-            self.add_immutable(sealed, wal_range);
-            let mut seal = self.seal_state_lock();
-            seal.last_seal_at = Some(self.executor.now());
+        self.extractor().validate_schema(&batch.schema())?;
+        let rows = batch.num_rows();
+        let commit_ts_column = UInt64Array::from(vec![commit_ts.get(); rows]);
+        self.insert_batch_with_mvcc_into_mutable(&batch, &commit_ts_column)
+    }
+
+    fn insert_batch_with_mvcc_into_mutable(
+        &self,
+        batch: &RecordBatch,
+        commit_ts_column: &UInt64Array,
+    ) -> Result<(), KeyExtractError> {
+        loop {
+            let mem = self.active_mem();
+            match mem.try_insert_batch_with_mvcc(batch, commit_ts_column)? {
+                Ok(()) => return Ok(()),
+                Err(MemInsertFailure::Sealed) => {
+                    let _wait = self.seal_op_lock.lock();
+                    drop(_wait);
+                }
+                Err(MemInsertFailure::Full) => {
+                    let sealed = self.seal_active_mem(Some(&mem), true)?;
+                    if !sealed && Arc::ptr_eq(&self.active_mem(), &mem) {
+                        return Err(KeyExtractError::Arrow(ArrowError::ComputeError(
+                            "insert failed after seal - batch too large for capacity".to_string(),
+                        )));
+                    }
+                }
+            }
         }
-        Ok(())
     }
 
     fn seal_mutable_now(&self) -> Result<(), KeyExtractError> {
-        if let Some(seg) = self.mem.seal_now()? {
-            let wal_range = self.take_mutable_wal_range();
-            self.add_immutable(seg, wal_range);
-            let mut seal = self.seal_state_lock();
-            seal.last_seal_at = Some(self.executor.now());
-        }
+        self.seal_active_mem(None, true)?;
         Ok(())
     }
 
@@ -176,30 +217,35 @@ where
         &self,
         batch: RecordBatch,
     ) -> Result<(), KeyExtractError> {
-        if let Some(sealed) = self.mem.insert_delete_batch(batch)? {
-            let wal_range = self.take_mutable_wal_range();
-            self.add_immutable(sealed, wal_range);
-            let mut seal = self.seal_state_lock();
-            seal.last_seal_at = Some(self.executor.now());
+        loop {
+            let mem = self.active_mem();
+            match mem.try_insert_delete_batch(&batch)? {
+                Ok(()) => return Ok(()),
+                Err(MemInsertFailure::Sealed) => {
+                    let _wait = self.seal_op_lock.lock();
+                    drop(_wait);
+                }
+                Err(MemInsertFailure::Full) => {
+                    let sealed = self.seal_active_mem(Some(&mem), true)?;
+                    if !sealed && Arc::ptr_eq(&self.active_mem(), &mem) {
+                        return Err(KeyExtractError::Arrow(ArrowError::ComputeError(
+                            "delete insert failed after seal - batch too large for capacity"
+                                .to_string(),
+                        )));
+                    }
+                }
+            }
         }
-        Ok(())
     }
 
-    pub(crate) fn mutable_has_conflict(&self, key: &KeyOwned, snapshot_ts: Timestamp) -> bool {
-        self.mem.has_conflict(key, snapshot_ts)
-    }
-
-    pub(crate) fn immutable_has_conflict(&self, key: &KeyOwned, snapshot_ts: Timestamp) -> bool {
-        self.seal_state_lock()
-            .immutables
-            .iter()
-            .any(|segment| segment.has_conflict(key, snapshot_ts))
+    pub(crate) fn inmem_has_conflict(&self, key: &KeyOwned, snapshot_ts: Timestamp) -> bool {
+        self.super_version_hub.inmem_has_conflict(key, snapshot_ts)
     }
 
     pub(crate) fn maybe_seal_after_insert(&self) -> Result<(), KeyExtractError> {
-        let last_seal = { self.seal_state_lock().last_seal_at };
+        let last_seal = self.super_version_hub.last_seal_at();
         let since = last_seal.map(|t| t.elapsed());
-        let stats = { self.mem.build_stats(since) };
+        let stats = self.active_mem().build_stats(since);
 
         if let SealDecision::Seal(_reason) = self.policy.evaluate(&stats) {
             self.seal_mutable_now()?;
@@ -384,12 +430,7 @@ where
 
     pub(crate) fn wal_live_frame_floor(&self) -> Option<u64> {
         let mutable_floor = self.mutable_wal_range_snapshot().map(|range| range.first);
-        let seal = self.seal_state_lock();
-        let immutable_floor = seal
-            .immutable_wal_ranges
-            .iter()
-            .filter_map(|range| range.as_ref().map(|r| r.first))
-            .min();
+        let immutable_floor = self.super_version_hub.min_immutable_wal_first();
 
         match (mutable_floor, immutable_floor) {
             (Some(lhs), Some(rhs)) => Some(lhs.min(rhs)),
@@ -411,6 +452,7 @@ where
             manifest_table: self.manifest_table,
             wal_config: self.wal_config.clone(),
             mutable_wal_range: Arc::clone(&self.mutable_wal_range),
+            super_version_hub: Arc::clone(&self.super_version_hub),
             prev_live_floor,
         }
     }
@@ -424,11 +466,9 @@ where
         self.record_mutable_wal_range(WalFrameRange { first, last });
     }
 
-    #[allow(clippy::arc_with_non_send_sync)]
+    #[cfg(test)]
     pub(crate) fn add_immutable(&self, seg: ImmutableSegment, wal_range: Option<WalFrameRange>) {
-        let mut seal = self.seal_state_lock();
-        seal.immutables.push(Arc::new(seg));
-        seal.immutable_wal_ranges.push(wal_range);
+        self.super_version_hub.add_immutable(seg, wal_range);
     }
 
     fn record_mutable_wal_range(&self, range: WalFrameRange) {
@@ -490,7 +530,8 @@ where
         });
     }
 
-    let commit_ts = db.next_commit_ts();
+    let commit_lease = db.begin_commit();
+    let commit_ts = commit_lease.timestamp();
 
     let partition_started = Instant::now();
     let (upsert_batch, delete_batch) =
@@ -572,18 +613,18 @@ where
             db.record_mutable_wal_range(range);
         }
         let mutable_insert_started = Instant::now();
-        if let Some(batch) = upsert_batch
-            && let Some(sealed) = db.mem.insert_batch(batch, commit_ts)?
-        {
-            let wal_range_take = db.take_mutable_wal_range();
-            db.add_immutable(sealed, wal_range_take);
+        if let Some(batch) = upsert_batch {
+            db.insert_into_mutable(batch, commit_ts)?;
         }
-        if let Some(batch) = delete_batch
-            && let Some(sealed) = db.mem.insert_delete_batch(batch)?
-        {
-            let wal_range_take = db.take_mutable_wal_range();
-            db.add_immutable(sealed, wal_range_take);
+        if let Some(batch) = delete_batch {
+            db.apply_committed_deletes(batch)?;
         }
+        // Re-record in case capacity-overflow sealing occurred inside insert/delete
+        // before placing the batch into the fresh mutable memtable.
+        if let Some(range) = wal_range {
+            db.record_mutable_wal_range(range);
+        }
+        commit_lease.publish();
         profile.mutable_insert_ns = duration_ns_u64(mutable_insert_started.elapsed());
         let seal_started = Instant::now();
         db.maybe_seal_after_insert()?;
@@ -656,10 +697,7 @@ where
         )));
     }
 
-    if let Some(sealed) = db.mem.insert_batch_with_mvcc(batch, commit_array)? {
-        let wal_range = db.take_mutable_wal_range();
-        db.add_immutable(sealed, wal_range);
-    }
+    db.insert_batch_with_mvcc_into_mutable(&batch, &commit_array)?;
     Ok(())
 }
 
@@ -675,10 +713,7 @@ where
 {
     validate_delete_batch_schema(db, &batch)?;
     validate_delete_commit_ts(&batch, commit_ts)?;
-    if let Some(sealed) = db.mem.insert_delete_batch(batch)? {
-        let wal_range = db.take_mutable_wal_range();
-        db.add_immutable(sealed, wal_range);
-    }
+    db.apply_committed_deletes(batch)?;
     Ok(())
 }
 

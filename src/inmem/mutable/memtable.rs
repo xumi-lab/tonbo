@@ -17,7 +17,7 @@ use arrow_array::{
 use arrow_schema::{ArrowError, SchemaRef};
 use arrow_select::interleave::interleave_record_batch;
 use crossbeam_skiplist::SkipMap;
-use parking_lot::{RwLock, RwLockReadGuard, RwLockUpgradableReadGuard};
+use parking_lot::{RwLock, RwLockReadGuard, RwLockUpgradableReadGuard, RwLockWriteGuard};
 use typed_arrow_dyn::{DynCell, DynProjection, DynRowRaw, DynSchema, DynViewError};
 
 use super::MutableMemTableMetrics;
@@ -268,6 +268,7 @@ pub(crate) struct DynMemInner {
     min_commit_ts: AtomicU64,
     max_commit_ts: AtomicU64,
     has_commit_ts: AtomicBool,
+    sealed: bool,
 }
 
 impl DynMemInner {
@@ -286,6 +287,7 @@ impl DynMemInner {
             min_commit_ts: AtomicU64::new(u64::MAX),
             max_commit_ts: AtomicU64::new(0),
             has_commit_ts: AtomicBool::new(false),
+            sealed: false,
         }
     }
 
@@ -508,9 +510,9 @@ impl DynMemInner {
         Ok(Ok(()))
     }
 
-    /// Seal into immutable, resetting this inner state.
-    fn seal(
-        &mut self,
+    /// Build an `ImmutableMemTable` snapshot without mutating this `DynMemInner`.
+    fn build_immutable(
+        &self,
         schema: &SchemaRef,
         extractor: &dyn KeyProjection,
     ) -> Result<Option<ImmutableMemTable>, KeyExtractError> {
@@ -518,10 +520,9 @@ impl DynMemInner {
             return Ok(None);
         }
 
-        // Take ownership of the index. SkipMap iteration is already sorted by
-        // KeyTsOwned's Ord impl: (key ascending, timestamp descending).
-        let index = std::mem::replace(&mut self.index, SkipMap::new());
-        let entry_count = index.len();
+        // SkipMap iteration is already sorted by KeyTsOwned's Ord impl:
+        // (key ascending, timestamp descending).
+        let entry_count = self.index.len();
 
         let mut adapted_upsert_slots: Vec<Option<usize>> = vec![None; self.batch_slots.len()];
         let mut adapted_upsert_batches: Vec<RecordBatch> = Vec::new();
@@ -541,7 +542,9 @@ impl DynMemInner {
         }
         let mut entry_metadata: Vec<(Timestamp, EntryKind)> = Vec::with_capacity(entry_count);
 
-        for (view, mutation) in index.into_iter() {
+        for entry in self.index.iter() {
+            let view = entry.key();
+            let mutation = entry.value();
             let ts = view.timestamp();
             match mutation {
                 DynMutation::Upsert(loc) => {
@@ -599,23 +602,6 @@ impl DynMemInner {
                 }
             }
         }
-
-        // Reset batch slots by replacing with fresh OnceLocks.
-        let capacity = self.batch_slots.len();
-        let fresh_batch_slots: Vec<OnceLock<BatchAttachment>> =
-            (0..capacity).map(|_| OnceLock::new()).collect();
-        self.batch_slots = fresh_batch_slots.into_boxed_slice();
-        self.batch_cursor.store(0, Ordering::SeqCst);
-
-        // Reset delete slots by replacing with fresh OnceLocks.
-        let delete_capacity = self.delete_slots.len();
-        let fresh_delete_slots: Vec<OnceLock<DeleteAttachment>> =
-            (0..delete_capacity).map(|_| OnceLock::new()).collect();
-        self.delete_slots = fresh_delete_slots.into_boxed_slice();
-        self.delete_cursor.store(0, Ordering::SeqCst);
-
-        self.metrics.reset_counters();
-        self.reset_commit_ts_bounds();
 
         let batch = if upsert_indices.is_empty() {
             RecordBatch::new_empty(schema.clone())
@@ -687,6 +673,38 @@ impl DynMemInner {
             mvcc,
             delete_sidecar,
         )))
+    }
+
+    /// Seal into immutable, resetting this inner state.
+    fn seal(
+        &mut self,
+        schema: &SchemaRef,
+        extractor: &dyn KeyProjection,
+    ) -> Result<Option<ImmutableMemTable>, KeyExtractError> {
+        let Some(immutable) = self.build_immutable(schema, extractor)? else {
+            return Ok(None);
+        };
+
+        self.index = SkipMap::new();
+
+        // Reset batch slots by replacing with fresh OnceLocks.
+        let capacity = self.batch_slots.len();
+        let fresh_batch_slots: Vec<OnceLock<BatchAttachment>> =
+            (0..capacity).map(|_| OnceLock::new()).collect();
+        self.batch_slots = fresh_batch_slots.into_boxed_slice();
+        self.batch_cursor.store(0, Ordering::SeqCst);
+
+        // Reset delete slots by replacing with fresh OnceLocks.
+        let delete_capacity = self.delete_slots.len();
+        let fresh_delete_slots: Vec<OnceLock<DeleteAttachment>> =
+            (0..delete_capacity).map(|_| OnceLock::new()).collect();
+        self.delete_slots = fresh_delete_slots.into_boxed_slice();
+        self.delete_cursor.store(0, Ordering::SeqCst);
+
+        self.metrics.reset_counters();
+        self.reset_commit_ts_bounds();
+
+        Ok(Some(immutable))
     }
 
     /// Scan dynamic rows using MVCC visibility semantics at `read_ts`.
@@ -829,6 +847,15 @@ impl DynMemInner {
     }
 }
 
+/// Failure modes for non-sealing inserts against a frozen or full [`DynMem`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MemInsertFailure {
+    /// Batch or delete slot capacity was exhausted.
+    Full,
+    /// This memtable was already frozen for sealing.
+    Sealed,
+}
+
 /// Columnar-style mutable table for dynamic mode with auto-sealing.
 ///
 /// - Accepts `RecordBatch` inserts; each batch is stored as a sealed chunk.
@@ -869,6 +896,16 @@ impl DynMem {
         }
     }
 
+    /// Create a fresh empty mutable memtable with the same extractors and capacity.
+    pub(crate) fn empty_like(&self, schema: SchemaRef) -> Self {
+        Self::with_capacity(
+            schema,
+            Arc::clone(&self.extractor),
+            Arc::clone(&self.delete_projection),
+            self.capacity,
+        )
+    }
+
     /// Return the current schema of the mutable memtable.
     pub(crate) fn schema(&self) -> SchemaRef {
         Arc::clone(&self.schema.read())
@@ -906,9 +943,82 @@ impl DynMem {
         }
     }
 
+    /// Attempt to insert a batch using explicit MVCC metadata without sealing on failure.
+    pub(crate) fn try_insert_batch_with_mvcc(
+        &self,
+        batch: &RecordBatch,
+        commit_ts_column: &UInt64Array,
+    ) -> Result<Result<(), MemInsertFailure>, KeyExtractError> {
+        let rows = batch.num_rows();
+        if commit_ts_column.len() != rows {
+            return Err(KeyExtractError::Arrow(ArrowError::ComputeError(
+                "commit_ts column length mismatch record batch".to_string(),
+            )));
+        }
+        if commit_ts_column.null_count() > 0 {
+            return Err(KeyExtractError::Arrow(ArrowError::ComputeError(
+                "commit_ts column contained null".to_string(),
+            )));
+        }
+
+        let guard = self.inner.read();
+        if guard.sealed {
+            return Ok(Err(MemInsertFailure::Sealed));
+        }
+        match guard.try_insert_batch(
+            self.extractor.as_ref(),
+            batch.clone(),
+            commit_ts_column.clone(),
+        ) {
+            Ok(Ok(())) => Ok(Ok(())),
+            Ok(Err(e)) => Err(e),
+            Err(()) => Ok(Err(MemInsertFailure::Full)),
+        }
+    }
+
+    /// Attempt to insert a key-only delete batch without sealing on failure.
+    pub(crate) fn try_insert_delete_batch(
+        &self,
+        batch: &RecordBatch,
+    ) -> Result<Result<(), MemInsertFailure>, KeyExtractError> {
+        self.delete_projection.validate_schema(&batch.schema())?;
+        let guard = self.inner.read();
+        if guard.sealed {
+            return Ok(Err(MemInsertFailure::Sealed));
+        }
+        match guard.try_insert_delete_batch(self.delete_projection.as_ref(), batch.clone()) {
+            Ok(Ok(())) => Ok(Ok(())),
+            Ok(Err(e)) => Err(e),
+            Err(()) => Ok(Err(MemInsertFailure::Full)),
+        }
+    }
+
+    /// Freeze this memtable read-only and build an [`ImmutableMemTable`] without clearing its
+    /// contents, so in-flight readers holding an older `SuperVersion` retain consistent access.
+    pub(crate) fn freeze_and_build_immutable(
+        &self,
+    ) -> Result<Option<ImmutableMemTable>, KeyExtractError> {
+        let mut write_guard = self.inner.write();
+        if write_guard.sealed || write_guard.index.is_empty() {
+            return Ok(None);
+        }
+        write_guard.sealed = true;
+        let read_guard = RwLockWriteGuard::downgrade(write_guard);
+        let current_schema = self.schema();
+        match read_guard.build_immutable(&current_schema, self.extractor.as_ref()) {
+            Ok(imm) => Ok(imm),
+            Err(err) => {
+                drop(read_guard);
+                self.inner.write().sealed = false;
+                Err(err)
+            }
+        }
+    }
+
     /// Insert a dynamic batch, auto-sealing if capacity is reached.
     ///
     /// Returns `Some(immutable)` if the memtable was sealed during this insert.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn insert_batch(
         &self,
         batch: RecordBatch,
@@ -923,6 +1033,7 @@ impl DynMem {
     /// Insert a batch using explicit MVCC metadata columns, auto-sealing if capacity reached.
     ///
     /// Returns `Some(immutable)` if the memtable was sealed during this insert.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn insert_batch_with_mvcc(
         &self,
         batch: RecordBatch,
@@ -979,6 +1090,7 @@ impl DynMem {
     /// Insert a batch of key-only deletes, auto-sealing if capacity reached.
     ///
     /// Returns `Some(immutable)` if the memtable was sealed during this insert.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn insert_delete_batch(
         &self,
         batch: RecordBatch,
@@ -1012,6 +1124,7 @@ impl DynMem {
     /// Force seal the current memtable state into an immutable.
     ///
     /// Returns `None` if the memtable was empty.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn seal_now(&self) -> Result<Option<ImmutableMemTable>, KeyExtractError> {
         let mut guard = self.inner.write();
         let current_schema = self.schema();
@@ -1237,10 +1350,10 @@ impl<'t> Iterator for DynMemBinaryRangeIter<'t> {
 
 /// A lightweight reference wrapper for testing that delegates to DynMem's test methods.
 #[cfg(all(test, feature = "tokio"))]
-pub(crate) struct TestMemRef<'a>(pub(crate) &'a DynMem);
+pub(crate) struct TestMemRef(pub(crate) Arc<DynMem>);
 
 #[cfg(all(test, feature = "tokio"))]
-impl<'a> TestMemRef<'a> {
+impl TestMemRef {
     /// Inspect all versions of a key in the memtable.
     pub fn inspect_versions(&self, key: &KeyOwned) -> Option<Vec<(Timestamp, bool)>> {
         self.0.inspect_versions(key)

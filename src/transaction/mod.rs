@@ -21,8 +21,8 @@ use typed_arrow_dyn::{
 use crate::manifest::{TableHead, VersionState};
 use crate::{
     db::{
-        DBError, DbInner, DynDbHandle, ScanBuilder, SnapshotPinGuard, TxnWalPublishContext,
-        WalFrameRange,
+        DBError, DbInner, DynDbHandle, ScanBuilder, SnapshotPinGuard, SuperVersion,
+        TxnWalPublishContext, WalFrameRange,
     },
     extractor::{KeyExtractError, KeyProjection, row_from_batch},
     key::{KeyOwned, KeyTsViewRaw},
@@ -67,21 +67,31 @@ pub enum SnapshotError {
 
 pub struct Snapshot {
     read_view: ReadView,
-    manifest: TableSnapshot,
+    super_version: Arc<SuperVersion>,
     _manifest_pin: Option<SnapshotPinGuard>,
 }
 
 impl Snapshot {
-    pub(crate) fn from_table_snapshot(
+    pub(crate) fn from_super_version(
         read_view: ReadView,
-        manifest: TableSnapshot,
+        super_version: Arc<SuperVersion>,
         manifest_pin: Option<SnapshotPinGuard>,
     ) -> Self {
         Self {
             read_view,
-            manifest,
+            super_version,
             _manifest_pin: manifest_pin,
         }
+    }
+
+    #[inline]
+    pub(crate) fn super_version(&self) -> &Arc<SuperVersion> {
+        &self.super_version
+    }
+
+    #[inline]
+    pub(crate) fn manifest_pin(&self) -> Option<SnapshotPinGuard> {
+        self._manifest_pin.clone()
     }
 
     /// MVCC visibility guard captured when the snapshot was created.
@@ -97,18 +107,24 @@ impl Snapshot {
     /// Manifest head describing the table state visible to the snapshot.
     #[cfg(all(test, feature = "tokio"))]
     pub(crate) fn head(&self) -> &TableHead {
-        &self.manifest.head
+        &self.super_version.manifest().head
     }
 
     /// Latest committed version included in the snapshot, when available.
     #[cfg(all(test, feature = "tokio"))]
     pub(crate) fn latest_version(&self) -> Option<&VersionState> {
-        self.manifest.latest_version.as_ref()
+        self.super_version.manifest().latest_version.as_ref()
     }
 
     /// Full manifest payload retained by the snapshot for downstream consumers.
     pub(crate) fn table_snapshot(&self) -> &TableSnapshot {
-        &self.manifest
+        self.super_version.manifest().as_ref()
+    }
+
+    /// Shared handle to the manifest snapshot retained across scan planning.
+    #[allow(dead_code)]
+    pub(crate) fn table_snapshot_arc(&self) -> Arc<TableSnapshot> {
+        Arc::clone(self.super_version.manifest())
     }
 
     /// Begin building a scan query using this snapshot for MVCC visibility.
@@ -437,11 +453,6 @@ where
         }
     }
 
-    /// Snapshot timestamp guarding conflict detection for this transaction.
-    pub(crate) fn read_ts(&self) -> Timestamp {
-        self.staged.snapshot_ts()
-    }
-
     /// Returns `true` when no mutations have been staged.
     pub fn is_empty(&self) -> bool {
         self.staged.is_empty()
@@ -512,7 +523,7 @@ where
                 DynMutation::Delete(_) => None,
             });
         }
-        let rows = self.read_mutable_rows(&*self.handle)?;
+        let rows = self.read_mutable_rows()?;
         Ok(rows.get(key).map(clone_dyn_row))
     }
 
@@ -577,29 +588,16 @@ where
         Ok(())
     }
 
-    fn read_mutable_rows<C>(
-        &self,
-        db: &DbInner<C, E>,
-    ) -> Result<BTreeMap<KeyOwned, DynRow>, TransactionError>
-    where
-        C: crate::manifest::ManifestFs<E>,
-        <C as fusio::fs::Fs>::File: fusio::durability::FileCommit,
-    {
-        let read_ts = self.read_ts();
-        let mut out = BTreeMap::new();
-        let rows = db
-            .scan_mutable_rows_at(read_ts)
-            .map_err(TransactionError::KeyExtract)?;
-        for (key_row, row) in rows {
-            out.insert(key_row.to_owned(), row);
+    fn read_mutable_rows(&self) -> Result<BTreeMap<KeyOwned, DynRow>, TransactionError> {
+        let view = self._snapshot.read_view();
+        if view.skip_inmem() {
+            return Ok(BTreeMap::new());
         }
-        for (key, row) in db
-            .scan_immutable_rows_at(read_ts)
-            .map_err(TransactionError::KeyExtract)?
-        {
-            out.entry(key.to_owned()).or_insert(row);
-        }
-        Ok(out)
+        crate::db::scan::scan_super_version_inmem_rows_at(
+            self._snapshot.super_version(),
+            view.read_ts(),
+        )
+        .map_err(TransactionError::KeyExtract)
     }
 
     /// Commit the staged mutations into the supplied DB, ensuring WAL durability first.
@@ -636,14 +634,13 @@ where
         }
 
         for (key, _) in staged.iter() {
-            if db.mutable_has_conflict(key, snapshot_ts)
-                || db.immutable_has_conflict(key, snapshot_ts)
-            {
+            if db.inmem_has_conflict(key, snapshot_ts) {
                 return Err(TransactionCommitError::WriteConflict(key.clone()));
             }
         }
 
-        let commit_ts = db.next_commit_ts();
+        let commit_lease = db.begin_commit();
+        let commit_ts = commit_lease.timestamp();
         let (rows, delete_keys) = staged.into_mutations();
         let mut upsert_payload = if rows.is_empty() {
             None
@@ -686,6 +683,8 @@ where
                         delete_payload.take(),
                         commit_ts,
                     )?;
+                    commit_lease.publish();
+                    publish_ctx.record_wal_range(&wal_range);
                     publish_ctx.finalize_manifest(wal_range).await?;
                 }
                 CommitAckMode::Fast => {
@@ -695,6 +694,7 @@ where
                         delete_payload.take(),
                         commit_ts,
                     )?;
+                    commit_lease.publish();
                     let publish_ctx = db.txn_publish_context(prev_live_floor);
                     let executor = Arc::clone(db.executor());
                     spawn_publish_task(executor, Arc::clone(&db), publish_ctx, tickets);
@@ -719,6 +719,7 @@ where
                 delete_payload.take(),
                 commit_ts,
             )?;
+            commit_lease.publish();
         }
 
         if !maintenance_deferred {
@@ -1430,7 +1431,7 @@ where
     ///
     /// This must be called BEFORE any operation that may trigger auto-seal,
     /// otherwise the sealed segment's WAL range would be incomplete.
-    fn record_wal_range(&self, wal_range: &WalFrameRange) {
+    pub(crate) fn record_wal_range(&self, wal_range: &WalFrameRange) {
         let mut guard = self
             .mutable_wal_range
             .lock()
@@ -1471,13 +1472,19 @@ where
             return Ok(());
         }
 
-        self.manifest
-            .apply_version_edits(
+        let (_, committed_manifest, cache_epoch) = self
+            .manifest
+            .apply_version_edits_with_snapshot(
                 self.manifest_table,
                 &[VersionEdit::SetWalSegments { segments: refs }],
             )
             .await
             .map_err(TransactionCommitError::Manifest)?;
+        self.super_version_hub.publish_manifest_update(
+            committed_manifest,
+            cache_epoch,
+            self.manifest.is_cached(),
+        );
 
         if let Ok(Some(floor)) = self.manifest.wal_floor(self.manifest_table).await
             && let Err(err) = manifest_ext::prune_wal_segments(cfg, &floor).await

@@ -9,8 +9,9 @@ use fusio_manifest::{
     context::ManifestContext,
     manifest::Manifest as FusioManifest,
     retention::DefaultRetention,
+    session::CommitOutcome,
     snapshot::{ScanRange, Snapshot},
-    types::Error as FusioManifestError,
+    types::{Error as FusioManifestError, TxnId},
 };
 use thiserror::Error;
 use tracing::instrument;
@@ -144,6 +145,17 @@ where
     }
 }
 
+fn snapshot_from_commit_outcome(outcome: CommitOutcome) -> Snapshot {
+    Snapshot {
+        head_tag: Some(outcome.head_tag),
+        txn_id: TxnId(outcome.head.last_txn_id),
+        last_segment_seq: outcome.head.last_segment_seq,
+        checkpoint_seq: outcome.head.merge_tree.compacted_segment_seq,
+        checkpoint_id: outcome.head.checkpoint_id,
+        level_runs: outcome.head.merge_tree.levels,
+    }
+}
+
 impl<HS, SS, CS, LS, E> Manifest<VersionCodec, HS, SS, CS, LS, E>
 where
     HS: HeadStore + MaybeSend + MaybeSync + 'static,
@@ -160,6 +172,17 @@ where
         table: TableId,
         edits: &[VersionEdit],
     ) -> ManifestResult<Timestamp> {
+        let (ts, _) = self.apply_version_edits_inner(table, edits, None).await?;
+        Ok(ts)
+    }
+
+    /// Apply edits and also return the committed [`VersionSnapshot`] so single-writer callers can
+    /// advance an in-memory snapshot cache without re-reading the manifest from storage.
+    pub(super) async fn apply_version_edits_returning_snapshot(
+        &self,
+        table: TableId,
+        edits: &[VersionEdit],
+    ) -> ManifestResult<(Timestamp, VersionSnapshot)> {
         self.apply_version_edits_inner(table, edits, None).await
     }
 
@@ -172,6 +195,20 @@ where
         expected_head: Option<Timestamp>,
         edits: &[VersionEdit],
     ) -> ManifestResult<Timestamp> {
+        let (ts, _) = self
+            .apply_version_edits_inner(table, edits, Some(expected_head))
+            .await?;
+        Ok(ts)
+    }
+
+    /// Apply edits with a CAS guard and return both the new manifest timestamp and the committed
+    /// [`VersionSnapshot`].
+    pub(super) async fn apply_version_edits_cas_returning_snapshot(
+        &self,
+        table: TableId,
+        expected_head: Option<Timestamp>,
+        edits: &[VersionEdit],
+    ) -> ManifestResult<(Timestamp, VersionSnapshot)> {
         self.apply_version_edits_inner(table, edits, Some(expected_head))
             .await
     }
@@ -191,7 +228,7 @@ where
         table: TableId,
         edits: &[VersionEdit],
         expected_head: Option<Option<Timestamp>>,
-    ) -> ManifestResult<Timestamp> {
+    ) -> ManifestResult<(Timestamp, VersionSnapshot)> {
         if edits.is_empty() {
             return Err(ManifestError::Invariant("no version edits provided"));
         }
@@ -269,14 +306,14 @@ where
                 table_id: table,
                 manifest_ts: next_txn,
             },
-            VersionValue::TableVersion(state),
+            VersionValue::TableVersion(state.clone()),
         );
 
         // Update table head with updated wal floor
         head.last_manifest_txn = Some(next_txn);
         head.wal_floor = wal_floor.clone();
 
-        session.put(head_key, VersionValue::TableHead(head));
+        session.put(head_key, VersionValue::TableHead(head.clone()));
 
         // Update WAL floor
         let wal_key = VersionKey::WalFloor { table_id: table };
@@ -285,14 +322,19 @@ where
             None => session.delete(wal_key),
         }
 
-        session.commit().await?;
+        let outcome = session.commit().await?;
+        let version_snapshot = VersionSnapshot {
+            manifest_snapshot: snapshot_from_commit_outcome(outcome),
+            head,
+            latest_version: Some(state),
+        };
         log_debug!(
             component = "manifest",
             event = "manifest_apply_committed",
             table_id = ?table,
             manifest_txn = ?next_txn,
         );
-        Ok(next_txn)
+        Ok((next_txn, version_snapshot))
     }
 
     #[instrument(
@@ -406,6 +448,7 @@ where
         })
     }
 
+    #[allow(dead_code)]
     #[instrument(
         name = "manifest::init_table_head",
         skip(self, head),
@@ -416,6 +459,20 @@ where
         table_id: TableId,
         head: TableHead,
     ) -> ManifestResult<()> {
+        let _ = self.init_table_head_with_outcome(table_id, head).await?;
+        Ok(())
+    }
+
+    #[instrument(
+        name = "manifest::init_table_head_with_outcome",
+        skip(self, head),
+        fields(component = "manifest", table_id = ?table_id)
+    )]
+    pub(super) async fn init_table_head_with_outcome(
+        &self,
+        table_id: TableId,
+        head: TableHead,
+    ) -> ManifestResult<(TableHead, Option<Snapshot>)> {
         let mut session = self.inner.session_write().await?;
         let key = VersionKey::TableHead { table_id };
         if let Some(value) = session.get(&key).await? {
@@ -431,19 +488,19 @@ where
                 }
                 std::cmp::Ordering::Equal => {
                     session.end().await?;
-                    return Ok(());
+                    return Ok((existing, None));
                 }
                 std::cmp::Ordering::Greater => {
                     existing.schema_version = head.schema_version;
-                    session.put(key, VersionValue::TableHead(existing));
-                    session.commit().await?;
-                    return Ok(());
+                    session.put(key, VersionValue::TableHead(existing.clone()));
+                    let outcome = session.commit().await?;
+                    return Ok((existing, Some(snapshot_from_commit_outcome(outcome))));
                 }
             }
         }
-        session.put(key, VersionValue::TableHead(head));
-        session.commit().await?;
-        Ok(())
+        session.put(key, VersionValue::TableHead(head.clone()));
+        let outcome = session.commit().await?;
+        Ok((head, Some(snapshot_from_commit_outcome(outcome))))
     }
 
     /// List committed versions of a table, ordered newest-first.

@@ -230,13 +230,7 @@ async fn wal_live_frame_floor_tracks_multi_frame_append() {
 
     let observed_range = db
         .mutable_wal_range_snapshot()
-        .or_else(|| {
-            db.seal_state_lock()
-                .immutable_wal_ranges
-                .first()
-                .copied()
-                .flatten()
-        })
+        .or_else(|| db.first_immutable_wal_range())
         .expect("wal range populated after ingest");
     assert_eq!(observed_range.first, frame::INITIAL_FRAME_SEQ);
     assert_eq!(observed_range.last, frame::INITIAL_FRAME_SEQ + 2);
@@ -252,11 +246,7 @@ async fn wal_live_frame_floor_tracks_multi_frame_append() {
     assert!(db.mutable_wal_range_snapshot().is_none());
     assert_eq!(db.wal_live_frame_floor(), Some(frame::INITIAL_FRAME_SEQ));
 
-    {
-        let mut seal = db.seal_state_lock();
-        seal.immutables.clear();
-        seal.immutable_wal_ranges.clear();
-    }
+    db.clear_immutables_for_test();
     assert_eq!(db.wal_live_frame_floor(), None);
 }
 
@@ -328,13 +318,7 @@ async fn wal_live_frame_floor_tracks_multi_frame_append_via_insert() {
 
     let observed_range = db
         .mutable_wal_range_snapshot()
-        .or_else(|| {
-            db.seal_state_lock()
-                .immutable_wal_ranges
-                .first()
-                .copied()
-                .flatten()
-        })
+        .or_else(|| db.first_immutable_wal_range())
         .expect("wal range populated after ingest");
     assert_eq!(observed_range.first, frame::INITIAL_FRAME_SEQ);
     assert_eq!(observed_range.last, frame::INITIAL_FRAME_SEQ + 2);
@@ -350,11 +334,7 @@ async fn wal_live_frame_floor_tracks_multi_frame_append_via_insert() {
     assert!(db.mutable_wal_range_snapshot().is_none());
     assert_eq!(db.wal_live_frame_floor(), Some(frame::INITIAL_FRAME_SEQ));
 
-    {
-        let mut seal = db.seal_state_lock();
-        seal.immutables.clear();
-        seal.immutable_wal_ranges.clear();
-    }
+    db.clear_immutables_for_test();
     assert_eq!(db.wal_live_frame_floor(), None);
 }
 
@@ -543,6 +523,7 @@ async fn flush_records_manifest_metadata() -> Result<(), Box<dyn std::error::Err
     let snapshot = db.manifest.snapshot_latest(db.manifest_table).await?;
     let latest = snapshot
         .latest_version
+        .as_ref()
         .expect("latest version should exist after flush");
     assert!(
         !latest.wal_segments().is_empty(),

@@ -91,6 +91,7 @@ async fn flush_publishes_manifest_version() {
     );
     let latest = snapshot
         .latest_version
+        .as_ref()
         .expect("latest version must exist after flush");
     assert_eq!(
         latest.commit_timestamp(),

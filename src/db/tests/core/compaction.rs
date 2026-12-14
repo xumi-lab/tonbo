@@ -1045,7 +1045,7 @@ async fn compaction_updates_manifest_wal_and_records_gc_plan()
         .manifest
         .snapshot_latest(db.inner().manifest_table)
         .await?;
-    let latest = snapshot.latest_version.expect("latest version");
+    let latest = snapshot.latest_version.as_ref().expect("latest version");
     assert_eq!(latest.wal_segments().len(), 1);
     assert_eq!(latest.wal_segments()[0].file_id(), wal_b.file_id());
     assert_eq!(
@@ -1157,7 +1157,7 @@ async fn compaction_preserves_manifest_wal_when_metadata_missing()
         .manifest
         .snapshot_latest(db.inner().manifest_table)
         .await?;
-    let latest = snapshot.latest_version.expect("latest version");
+    let latest = snapshot.latest_version.as_ref().expect("latest version");
     assert_eq!(
         latest.wal_segments(),
         &[wal_a.clone(), wal_b.clone()],
@@ -1343,7 +1343,7 @@ async fn compaction_e2e_merges_and_advances_wal_floor() -> Result<(), Box<dyn st
         .manifest
         .snapshot_latest(db.inner().manifest_table)
         .await?;
-    let latest = snapshot.latest_version.expect("latest version");
+    let latest = snapshot.latest_version.as_ref().expect("latest version");
     assert_eq!(latest.wal_segments().len(), 2);
     let wal_ids: HashSet<_> = latest
         .wal_segments()
@@ -2570,6 +2570,7 @@ async fn physical_stale_sst_debt_can_exist_while_persisted_gc_plan_is_empty()
         .snapshot_latest(db.manifest_table)
         .await?
         .latest_version
+        .as_ref()
         .expect("latest version")
         .ssts()
         .iter()
@@ -3247,7 +3248,7 @@ async fn compaction_self_kick_advances_without_periodic_tick()
     }
 
     let snapshot = db.manifest.snapshot_latest(db.manifest_table).await?;
-    let latest = snapshot.latest_version.expect("latest version");
+    let latest = snapshot.latest_version.as_ref().expect("latest version");
     assert!(
         latest.ssts().len() > 2 && !latest.ssts()[2].is_empty(),
         "expected L2 compaction to complete without new writes"

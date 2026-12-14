@@ -1,4 +1,10 @@
-use std::sync::Arc;
+use std::{
+    collections::HashMap,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+};
 
 #[cfg(test)]
 use fusio::mem::fs::InMemoryFs;
@@ -12,6 +18,7 @@ use fusio_manifest::{
     BackoffPolicy, CheckpointStoreImpl, HeadStoreImpl, LeaseStoreImpl, ManifestContext,
     SegmentStoreImpl, snapshot::Snapshot, types::Error as FusioManifestError,
 };
+use parking_lot::RwLock;
 use tracing::instrument;
 
 use super::{
@@ -29,6 +36,246 @@ use crate::{
     mvcc::Timestamp,
     observability::{log_debug, log_info},
 };
+
+/// Controls how [`TonboManifest`] reads the current table snapshot for queries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ManifestReadPolicy {
+    /// Read the manifest head and latest version through `fusio-manifest` on every snapshot.
+    ///
+    /// This is safe for multi-writer deployments sharing object storage without an in-process
+    /// coordinator, at the cost of creating and releasing a manifest read lease per read.
+    #[default]
+    Direct,
+    /// Cache the latest [`TableSnapshot`] in memory and update it atomically on every local
+    /// manifest publish (`ingest`, flush/minor compaction, major compaction, `evolve_schema`).
+    ///
+    /// Intended for single-writer deployments (such as local embedded instances guarded by an
+    /// exclusive process lock) where this [`DB`](crate::db::DB) process owns all writes. Callers
+    /// can explicitly synchronize external manifest changes via
+    /// [`DB::refresh_manifest_snapshot`](crate::db::DB::refresh_manifest_snapshot).
+    SingleWriterCached,
+}
+
+#[derive(Debug, Default)]
+struct ManifestCacheState {
+    table_metas: HashMap<TableId, TableMeta>,
+    snapshots: HashMap<TableId, Arc<TableSnapshot>>,
+}
+
+#[derive(Debug)]
+struct ManifestReadCache {
+    policy: ManifestReadPolicy,
+    state: RwLock<ManifestCacheState>,
+    epoch: AtomicU64,
+}
+
+pub(crate) fn should_replace_snapshot(current: &TableSnapshot, candidate: &TableSnapshot) -> bool {
+    match (
+        current.head.last_manifest_txn,
+        candidate.head.last_manifest_txn,
+    ) {
+        (None, None) => candidate.head.schema_version >= current.head.schema_version,
+        (None, Some(_)) => true,
+        (Some(_), None) => false,
+        (Some(cur_ts), Some(cand_ts)) => {
+            cand_ts > cur_ts
+                || (cand_ts == cur_ts
+                    && candidate.head.schema_version >= current.head.schema_version)
+        }
+    }
+}
+
+impl ManifestReadCache {
+    fn new(policy: ManifestReadPolicy) -> Self {
+        Self {
+            policy,
+            state: RwLock::new(ManifestCacheState::default()),
+            epoch: AtomicU64::new(0),
+        }
+    }
+
+    fn is_cached(&self) -> bool {
+        matches!(self.policy, ManifestReadPolicy::SingleWriterCached)
+    }
+
+    fn policy(&self) -> ManifestReadPolicy {
+        self.policy
+    }
+
+    fn epoch(&self) -> u64 {
+        self.epoch.load(Ordering::Acquire)
+    }
+
+    fn seed_table_meta(&self, meta: &TableMeta) {
+        if !self.is_cached() {
+            return;
+        }
+        let table = meta.table_id;
+        let mut guard = self.state.write();
+        let update_meta = match guard.table_metas.get(&table) {
+            Some(existing) => meta.schema_version >= existing.schema_version,
+            None => true,
+        };
+        if update_meta {
+            guard.table_metas.insert(table, meta.clone());
+        }
+    }
+
+    fn get_snapshot(&self, table: TableId) -> Option<Arc<TableSnapshot>> {
+        self.get_snapshot_with_epoch(table).0
+    }
+
+    fn get_snapshot_with_epoch(&self, table: TableId) -> (Option<Arc<TableSnapshot>>, u64) {
+        if !self.is_cached() {
+            return (None, 0);
+        }
+        let guard = self.state.read();
+        let snap = guard.snapshots.get(&table).cloned();
+        let epoch = self.epoch.load(Ordering::Acquire);
+        (snap, epoch)
+    }
+
+    fn get_wal_floor(&self, table: TableId) -> Option<Option<WalSegmentRef>> {
+        if !self.is_cached() {
+            return None;
+        }
+        self.state
+            .read()
+            .snapshots
+            .get(&table)
+            .map(|snap| snap.head.wal_floor.clone())
+    }
+
+    fn install_snapshot(
+        &self,
+        table: TableId,
+        candidate: Arc<TableSnapshot>,
+    ) -> (Arc<TableSnapshot>, u64) {
+        if !self.is_cached() {
+            return (candidate, 0);
+        }
+        let mut guard = self.state.write();
+        let update_meta = match guard.table_metas.get(&table) {
+            Some(existing) => candidate._table_meta.schema_version >= existing.schema_version,
+            None => true,
+        };
+        if update_meta {
+            guard
+                .table_metas
+                .insert(table, candidate._table_meta.clone());
+        }
+        let installed = match guard.snapshots.get(&table) {
+            Some(current) if !should_replace_snapshot(current, &candidate) => Arc::clone(current),
+            _ => {
+                guard.snapshots.insert(table, Arc::clone(&candidate));
+                candidate
+            }
+        };
+        let epoch = self.epoch.fetch_add(1, Ordering::AcqRel).saturating_add(1);
+        (installed, epoch)
+    }
+
+    fn record_version_commit(
+        &self,
+        table: TableId,
+        mut version: VersionSnapshot,
+    ) -> (Option<Arc<TableSnapshot>>, u64) {
+        if !self.is_cached() {
+            return (None, 0);
+        }
+        let mut guard = self.state.write();
+        let meta = guard
+            .snapshots
+            .get(&table)
+            .map(|snap| snap._table_meta.clone())
+            .or_else(|| guard.table_metas.get(&table).cloned());
+        let Some(meta) = meta else {
+            guard.snapshots.remove(&table);
+            let epoch = self.epoch.fetch_add(1, Ordering::AcqRel).saturating_add(1);
+            return (None, epoch);
+        };
+        version.head.schema_version = version.head.schema_version.max(meta.schema_version);
+        let candidate = Arc::new(TableSnapshot::from_parts(version, meta));
+        let replace = guard
+            .snapshots
+            .get(&table)
+            .is_none_or(|current| should_replace_snapshot(current, &candidate));
+        if replace {
+            guard.snapshots.insert(table, candidate);
+        }
+        let result = guard.snapshots.get(&table).cloned();
+        let epoch = self.epoch.fetch_add(1, Ordering::AcqRel).saturating_add(1);
+        (result, epoch)
+    }
+
+    fn record_table_registration(
+        &self,
+        meta: &TableMeta,
+        effective_head: TableHead,
+        commit_snapshot: Option<Snapshot>,
+    ) {
+        if !self.is_cached() {
+            return;
+        }
+        let table = meta.table_id;
+        let mut guard = self.state.write();
+        let update_meta = match guard.table_metas.get(&table) {
+            Some(existing) => meta.schema_version >= existing.schema_version,
+            None => true,
+        };
+        if update_meta {
+            guard.table_metas.insert(table, meta.clone());
+        }
+
+        if effective_head.last_manifest_txn.is_none()
+            && let Some(manifest_snap) = commit_snapshot
+        {
+            let can_install = guard.snapshots.get(&table).is_none_or(|current| {
+                current.head.last_manifest_txn.is_none()
+                    && effective_head.schema_version >= current.head.schema_version
+            });
+            if can_install {
+                guard.snapshots.insert(
+                    table,
+                    Arc::new(TableSnapshot {
+                        _manifest_snapshot: manifest_snap,
+                        head: effective_head,
+                        latest_version: None,
+                        _table_meta: meta.clone(),
+                    }),
+                );
+            }
+        } else if let Some(existing) = guard.snapshots.get(&table).cloned()
+            && effective_head.schema_version >= existing.head.schema_version
+        {
+            let mut updated_head = existing.head.clone();
+            updated_head.schema_version = effective_head.schema_version;
+            let manifest_snapshot = match commit_snapshot {
+                Some(snap) if snap.txn_id >= existing._manifest_snapshot.txn_id => snap,
+                _ => existing._manifest_snapshot.clone(),
+            };
+            guard.snapshots.insert(
+                table,
+                Arc::new(TableSnapshot {
+                    _manifest_snapshot: manifest_snapshot,
+                    head: updated_head,
+                    latest_version: existing.latest_version.clone(),
+                    _table_meta: meta.clone(),
+                }),
+            );
+        }
+        self.epoch.fetch_add(1, Ordering::AcqRel);
+    }
+
+    fn invalidate(&self, table: TableId) {
+        if !self.is_cached() {
+            return;
+        }
+        let mut guard = self.state.write();
+        guard.snapshots.remove(&table);
+        self.epoch.fetch_add(1, Ordering::AcqRel);
+    }
+}
 
 /// Concrete manifest type alias for a given filesystem and executor.
 pub(super) type ManifestInstance<C, FS, E> = Manifest<
@@ -82,6 +329,7 @@ where
     version: ManifestInstance<VersionCodec, FS, E>,
     catalog: ManifestInstance<CatalogCodec, FS, E>,
     gc_plan: ManifestInstance<GcPlanCodec, FS, E>,
+    cache: Arc<ManifestReadCache>,
 }
 
 impl<FS, E> Clone for TonboManifest<FS, E>
@@ -99,6 +347,7 @@ where
             version: self.version.clone(),
             catalog: self.catalog.clone(),
             gc_plan: self.gc_plan.clone(),
+            cache: Arc::clone(&self.cache),
         }
     }
 }
@@ -117,37 +366,121 @@ where
         version: ManifestInstance<VersionCodec, FS, E>,
         catalog: ManifestInstance<CatalogCodec, FS, E>,
         gc_plan: ManifestInstance<GcPlanCodec, FS, E>,
+        read_policy: ManifestReadPolicy,
     ) -> Self {
         Self {
             version,
             catalog,
             gc_plan,
+            cache: Arc::new(ManifestReadCache::new(read_policy)),
         }
     }
 
+    /// Returns the active [`ManifestReadPolicy`] governing snapshot reads on this manifest.
+    pub fn read_policy(&self) -> ManifestReadPolicy {
+        self.cache.policy()
+    }
+
+    #[inline]
+    pub(crate) fn is_cached(&self) -> bool {
+        self.cache.is_cached()
+    }
+
+    #[inline]
+    pub(crate) fn cache_epoch(&self) -> u64 {
+        self.cache.epoch()
+    }
+
+    #[inline]
+    pub(crate) fn seed_table_meta(&self, meta: &TableMeta) {
+        self.cache.seed_table_meta(meta);
+    }
+
+    #[inline]
+    pub(crate) fn try_cached_snapshot_with_epoch(
+        &self,
+        table: TableId,
+    ) -> (Option<Arc<TableSnapshot>>, u64) {
+        self.cache.get_snapshot_with_epoch(table)
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) async fn apply_version_edits(
         &self,
         table: TableId,
         edits: &[VersionEdit],
     ) -> ManifestResult<Timestamp> {
-        self.version.apply_version_edits(table, edits).await
+        let (ts, _, _) = self.apply_version_edits_with_snapshot(table, edits).await?;
+        Ok(ts)
     }
 
+    pub(crate) async fn apply_version_edits_with_snapshot(
+        &self,
+        table: TableId,
+        edits: &[VersionEdit],
+    ) -> ManifestResult<(Timestamp, Option<Arc<TableSnapshot>>, u64)> {
+        match self
+            .version
+            .apply_version_edits_returning_snapshot(table, edits)
+            .await
+        {
+            Ok((ts, version_snapshot)) => {
+                let (snapshot, epoch) = self.cache.record_version_commit(table, version_snapshot);
+                Ok((ts, snapshot, epoch))
+            }
+            Err(err) => {
+                self.cache.invalidate(table);
+                Err(err)
+            }
+        }
+    }
+
+    #[allow(dead_code)]
     pub(crate) async fn apply_version_edits_cas(
         &self,
         table: TableId,
         expected_head: Option<Timestamp>,
         edits: &[VersionEdit],
     ) -> ManifestResult<Timestamp> {
-        self.version
-            .apply_version_edits_cas(table, expected_head, edits)
-            .await
+        let (ts, _, _) = self
+            .apply_version_edits_cas_with_snapshot(table, expected_head, edits)
+            .await?;
+        Ok(ts)
     }
 
-    pub(crate) async fn snapshot_latest(&self, table: TableId) -> ManifestResult<TableSnapshot> {
+    pub(crate) async fn apply_version_edits_cas_with_snapshot(
+        &self,
+        table: TableId,
+        expected_head: Option<Timestamp>,
+        edits: &[VersionEdit],
+    ) -> ManifestResult<(Timestamp, Option<Arc<TableSnapshot>>, u64)> {
+        match self
+            .version
+            .apply_version_edits_cas_returning_snapshot(table, expected_head, edits)
+            .await
+        {
+            Ok((ts, version_snapshot)) => {
+                let (snapshot, epoch) = self.cache.record_version_commit(table, version_snapshot);
+                Ok((ts, snapshot, epoch))
+            }
+            Err(err) => {
+                self.cache.invalidate(table);
+                Err(err)
+            }
+        }
+    }
+
+    pub(crate) async fn snapshot_latest(
+        &self,
+        table: TableId,
+    ) -> ManifestResult<Arc<TableSnapshot>> {
+        if let Some(cached) = self.cache.get_snapshot(table) {
+            return Ok(cached);
+        }
         let version_snapshot = self.version.snapshot_latest(table).await?;
         let table_meta = self.catalog.table_meta(table).await?;
-        Ok(TableSnapshot::from_parts(version_snapshot, table_meta))
+        let candidate = Arc::new(TableSnapshot::from_parts(version_snapshot, table_meta));
+        Ok(self.cache.install_snapshot(table, candidate).0)
     }
 
     /// Capture the latest manifest view, optionally falling back to a cached `TableMeta`
@@ -156,24 +489,75 @@ where
         &self,
         table: TableId,
         fallback: &TableMeta,
-    ) -> ManifestResult<TableSnapshot> {
-        match self.catalog.table_meta(table).await {
+    ) -> ManifestResult<Arc<TableSnapshot>> {
+        self.snapshot_latest_with_fallback_and_epoch(table, fallback)
+            .await
+            .map(|(snap, _)| snap)
+    }
+
+    /// Capture the latest manifest view atomically paired with the read cache epoch.
+    pub(crate) async fn snapshot_latest_with_fallback_and_epoch(
+        &self,
+        table: TableId,
+        fallback: &TableMeta,
+    ) -> ManifestResult<(Arc<TableSnapshot>, u64)> {
+        let (cached, epoch) = self.cache.get_snapshot_with_epoch(table);
+        if let Some(cached) = cached {
+            return Ok((cached, epoch));
+        }
+        self.load_and_cache_snapshot_with_fallback(table, fallback)
+            .await
+    }
+
+    /// Reload the latest manifest snapshot from storage, bypassing the in-memory read cache,
+    /// and publish the refreshed snapshot monotonically when caching is enabled.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) async fn refresh_snapshot_with_fallback(
+        &self,
+        table: TableId,
+        fallback: &TableMeta,
+    ) -> ManifestResult<Arc<TableSnapshot>> {
+        self.refresh_snapshot_with_fallback_and_epoch(table, fallback)
+            .await
+            .map(|(snap, _)| snap)
+    }
+
+    /// Reload the latest manifest snapshot from storage atomically paired with the updated cache epoch.
+    pub(crate) async fn refresh_snapshot_with_fallback_and_epoch(
+        &self,
+        table: TableId,
+        fallback: &TableMeta,
+    ) -> ManifestResult<(Arc<TableSnapshot>, u64)> {
+        self.load_and_cache_snapshot_with_fallback(table, fallback)
+            .await
+    }
+
+    async fn load_and_cache_snapshot_with_fallback(
+        &self,
+        table: TableId,
+        fallback: &TableMeta,
+    ) -> ManifestResult<(Arc<TableSnapshot>, u64)> {
+        let candidate = match self.catalog.table_meta(table).await {
             Ok(meta) => {
                 let version_snapshot = self.version.snapshot_latest(table).await?;
-                Ok(TableSnapshot::from_parts(version_snapshot, meta))
+                Arc::new(TableSnapshot::from_parts(version_snapshot, meta))
             }
             Err(ManifestError::Invariant("catalog metadata missing for table_id")) => {
                 let version_snapshot = self.version.snapshot_latest(table).await?;
-                Ok(TableSnapshot::from_parts(
+                Arc::new(TableSnapshot::from_parts(
                     version_snapshot,
                     fallback.clone(),
                 ))
             }
-            Err(err) => Err(err),
-        }
+            Err(err) => return Err(err),
+        };
+        Ok(self.cache.install_snapshot(table, candidate))
     }
 
     pub(crate) async fn wal_floor(&self, table: TableId) -> ManifestResult<Option<WalSegmentRef>> {
+        if let Some(cached) = self.cache.get_wal_floor(table) {
+            return Ok(cached);
+        }
         self.version.wal_floor(table).await
     }
 
@@ -182,8 +566,14 @@ where
         self.catalog.list_tables().await
     }
 
-    async fn init_table_head(&self, table_id: TableId, head: TableHead) -> ManifestResult<()> {
-        self.version.init_table_head(table_id, head).await
+    async fn init_table_head_with_outcome(
+        &self,
+        table_id: TableId,
+        head: TableHead,
+    ) -> ManifestResult<(TableHead, Option<Snapshot>)> {
+        self.version
+            .init_table_head_with_outcome(table_id, head)
+            .await
     }
 
     async fn init_catalog(&self) -> ManifestResult<()> {
@@ -201,16 +591,19 @@ where
         definition: &TableDefinition,
     ) -> ManifestResult<TableMeta> {
         let meta = self.catalog.register_table(file_ids, definition).await?;
-        self.init_table_head(
-            meta.table_id,
-            TableHead {
-                table_id: meta.table_id,
-                schema_version: meta.schema_version,
-                wal_floor: None,
-                last_manifest_txn: None,
-            },
-        )
-        .await?;
+        let (effective_head, commit_snapshot) = self
+            .init_table_head_with_outcome(
+                meta.table_id,
+                TableHead {
+                    table_id: meta.table_id,
+                    schema_version: meta.schema_version,
+                    wal_floor: None,
+                    last_manifest_txn: None,
+                },
+            )
+            .await?;
+        self.cache
+            .record_table_registration(&meta, effective_head, commit_snapshot);
         log_info!(
             component = "manifest",
             event = "manifest_table_registered",
@@ -370,10 +763,13 @@ where
         &self,
         table: TableId,
         manifest_ts: Timestamp,
-    ) -> ManifestResult<TableSnapshot> {
+    ) -> ManifestResult<Arc<TableSnapshot>> {
         let version_snapshot = self.version.snapshot_at_version(table, manifest_ts).await?;
         let table_meta = self.catalog.table_meta(table).await?;
-        Ok(TableSnapshot::from_parts(version_snapshot, table_meta))
+        Ok(Arc::new(TableSnapshot::from_parts(
+            version_snapshot,
+            table_meta,
+        )))
     }
 }
 
@@ -420,20 +816,55 @@ where
     LeaseStoreImpl<InMemoryFs, E>: fusio_manifest::LeaseStore,
     <InMemoryFs as Fs>::File: fusio::durability::FileCommit,
 {
+    init_in_memory_manifest_with_policy(executor, ManifestReadPolicy::Direct).await
+}
+
+/// Construct an in-memory manifest configured with the given [`ManifestReadPolicy`].
+#[cfg(test)]
+pub(crate) async fn init_in_memory_manifest_with_policy<E>(
+    executor: E,
+    read_policy: ManifestReadPolicy,
+) -> ManifestResult<TonboManifest<InMemoryFs, E>>
+where
+    E: Executor + Timer + Clone + 'static,
+    LeaseStoreImpl<InMemoryFs, E>: fusio_manifest::LeaseStore,
+    <InMemoryFs as Fs>::File: fusio::durability::FileCommit,
+{
     let root = Path::default();
-    init_fs_manifest(InMemoryFs::new(), &root, executor).await
+    init_fs_manifest_with_policy(InMemoryFs::new(), &root, executor, read_policy).await
 }
 
 /// Construct a manifest rooted under `root/manifest` using the provided filesystem backend.
-#[instrument(
-    name = "manifest::init_fs_manifest",
-    skip(fs, root, executor),
-    fields(component = "manifest")
-)]
+#[cfg(test)]
 pub(crate) async fn init_fs_manifest<FS, E>(
     fs: FS,
     root: &Path,
     executor: E,
+) -> ManifestResult<TonboManifest<FS, E>>
+where
+    FS: super::ManifestFs<E>,
+    E: Executor + Timer + Clone + 'static,
+    HeadStoreImpl<FS>: fusio_manifest::HeadStore,
+    SegmentStoreImpl<FS>: fusio_manifest::SegmentIo,
+    CheckpointStoreImpl<FS>: fusio_manifest::CheckpointStore,
+    LeaseStoreImpl<FS, E>: fusio_manifest::LeaseStore,
+    <FS as Fs>::File: fusio::durability::FileCommit,
+{
+    init_fs_manifest_with_policy(fs, root, executor, ManifestReadPolicy::Direct).await
+}
+
+/// Construct a manifest rooted under `root/manifest` using the provided filesystem backend and
+/// snapshot read policy.
+#[instrument(
+    name = "manifest::init_fs_manifest",
+    skip(fs, root, executor),
+    fields(component = "manifest", read_policy = ?read_policy)
+)]
+pub(crate) async fn init_fs_manifest_with_policy<FS, E>(
+    fs: FS,
+    root: &Path,
+    executor: E,
+    read_policy: ManifestReadPolicy,
 ) -> ManifestResult<TonboManifest<FS, E>>
 where
     FS: super::ManifestFs<E>,
@@ -458,7 +889,7 @@ where
     let catalog_manifest =
         open_manifest_instance::<FS, CatalogCodec, E>(fs.clone(), &catalog_root, executor.clone());
     let gc_manifest = open_manifest_instance::<FS, GcPlanCodec, E>(fs.clone(), &gc_root, executor);
-    let tonbo = TonboManifest::new(version_manifest, catalog_manifest, gc_manifest);
+    let tonbo = TonboManifest::new(version_manifest, catalog_manifest, gc_manifest, read_policy);
     tonbo.init_catalog().await?;
     log_debug!(component = "manifest", event = "manifest_initialized",);
     Ok(tonbo)
@@ -729,5 +1160,442 @@ mod tests {
             "historical SSTs should not be protected unless a live snapshot pins them",
         );
         assert!(root_set.contains_path(&FusioPath::from("L2/3.parquet")));
+    }
+
+    use std::{
+        pin::Pin,
+        sync::atomic::{AtomicU64, Ordering},
+    };
+
+    use fusio::{
+        dynamic::MaybeSendFuture,
+        fs::{CasCondition, FileMeta, FileSystemTag, OpenOptions},
+    };
+    use fusio_manifest::ObjectHead;
+    use futures::Stream;
+
+    #[derive(Debug, Default)]
+    struct ManifestFsCounters {
+        manifest_opens: AtomicU64,
+        head_loads: AtomicU64,
+        lease_puts: AtomicU64,
+        lease_removes: AtomicU64,
+    }
+
+    impl ManifestFsCounters {
+        fn reset(&self) {
+            self.manifest_opens.store(0, Ordering::Relaxed);
+            self.head_loads.store(0, Ordering::Relaxed);
+            self.lease_puts.store(0, Ordering::Relaxed);
+            self.lease_removes.store(0, Ordering::Relaxed);
+        }
+
+        fn total_ops(&self) -> u64 {
+            self.manifest_opens.load(Ordering::Relaxed)
+                + self.head_loads.load(Ordering::Relaxed)
+                + self.lease_puts.load(Ordering::Relaxed)
+                + self.lease_removes.load(Ordering::Relaxed)
+        }
+    }
+
+    #[derive(Clone)]
+    struct CountingManifestFs<FS> {
+        inner: FS,
+        counters: Arc<ManifestFsCounters>,
+    }
+
+    impl<FS> CountingManifestFs<FS> {
+        fn new(inner: FS, counters: Arc<ManifestFsCounters>) -> Self {
+            Self { inner, counters }
+        }
+    }
+
+    fn is_manifest_path(path: &FusioPath) -> bool {
+        let raw = path.as_ref();
+        raw == "manifest" || raw.starts_with("manifest/") || raw.contains("/manifest/")
+    }
+
+    fn is_head_path(path: &FusioPath) -> bool {
+        let raw = path.as_ref();
+        raw == "head.json" || raw.ends_with("/head.json")
+    }
+
+    fn is_lease_path(path: &FusioPath) -> bool {
+        let raw = path.as_ref();
+        raw.starts_with("leases/") || raw.contains("/leases/")
+    }
+
+    impl<FS> Fs for CountingManifestFs<FS>
+    where
+        FS: Fs + Clone + Send + Sync + 'static,
+    {
+        type File = <FS as Fs>::File;
+
+        fn file_system(&self) -> FileSystemTag {
+            self.inner.file_system()
+        }
+
+        async fn open_options(
+            &self,
+            path: &FusioPath,
+            options: OpenOptions,
+        ) -> Result<Self::File, fusio::Error> {
+            if is_manifest_path(path) {
+                self.counters.manifest_opens.fetch_add(1, Ordering::Relaxed);
+            }
+            self.inner.open_options(path, options).await
+        }
+
+        async fn create_dir_all(path: &FusioPath) -> Result<(), fusio::Error> {
+            FS::create_dir_all(path).await
+        }
+
+        async fn list(
+            &self,
+            path: &FusioPath,
+        ) -> Result<impl Stream<Item = Result<FileMeta, fusio::Error>> + MaybeSend, fusio::Error>
+        {
+            self.inner.list(path).await
+        }
+
+        async fn remove(&self, path: &FusioPath) -> Result<(), fusio::Error> {
+            if is_lease_path(path) {
+                self.counters.lease_removes.fetch_add(1, Ordering::Relaxed);
+            }
+            self.inner.remove(path).await
+        }
+
+        async fn copy(&self, from: &FusioPath, to: &FusioPath) -> Result<(), fusio::Error> {
+            self.inner.copy(from, to).await
+        }
+
+        async fn link(&self, from: &FusioPath, to: &FusioPath) -> Result<(), fusio::Error> {
+            self.inner.link(from, to).await
+        }
+
+        async fn exists(&self, path: &FusioPath) -> Result<bool, fusio::Error> {
+            self.inner.exists(path).await
+        }
+    }
+
+    impl<FS> FsCas for CountingManifestFs<FS>
+    where
+        FS: FsCas + Clone + Send + Sync + 'static,
+    {
+        fn load_with_tag(
+            &self,
+            path: &FusioPath,
+        ) -> Pin<
+            Box<dyn MaybeSendFuture<Output = Result<Option<(Vec<u8>, String)>, fusio::Error>> + '_>,
+        > {
+            if is_head_path(path) {
+                self.counters.head_loads.fetch_add(1, Ordering::Relaxed);
+            }
+            self.inner.load_with_tag(path)
+        }
+
+        fn put_conditional(
+            &self,
+            path: &FusioPath,
+            payload: &[u8],
+            content_type: Option<&str>,
+            metadata: Option<Vec<(String, String)>>,
+            condition: CasCondition,
+        ) -> Pin<Box<dyn MaybeSendFuture<Output = Result<String, fusio::Error>> + '_>> {
+            if is_lease_path(path) {
+                self.counters.lease_puts.fetch_add(1, Ordering::Relaxed);
+            }
+            self.inner
+                .put_conditional(path, payload, content_type, metadata, condition)
+        }
+    }
+
+    impl<FS> ObjectHead for CountingManifestFs<FS>
+    where
+        FS: ObjectHead + Clone + Send + Sync + 'static,
+    {
+        fn head_metadata<'a>(
+            &'a self,
+            path: &'a FusioPath,
+        ) -> Pin<
+            Box<
+                dyn MaybeSendFuture<Output = Result<Option<HashMap<String, String>>, fusio::Error>>
+                    + 'a,
+            >,
+        > {
+            self.inner.head_metadata(path)
+        }
+    }
+
+    fn test_definition(version: u32) -> TableDefinition {
+        TableDefinition {
+            name: "cached-test".into(),
+            schema_fingerprint: format!("fp-v{version}"),
+            primary_key_columns: vec!["id".into()],
+            schema_version: version,
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn single_writer_cached_avoids_repeated_manifest_reads() {
+        let direct_counters = Arc::new(ManifestFsCounters::default());
+        let direct_fs = CountingManifestFs::new(InMemoryFs::new(), Arc::clone(&direct_counters));
+        let root = FusioPath::default();
+        let direct = init_fs_manifest_with_policy(
+            direct_fs,
+            &root,
+            TokioExecutor::default(),
+            ManifestReadPolicy::Direct,
+        )
+        .await
+        .expect("direct manifest");
+        assert_eq!(direct.read_policy(), ManifestReadPolicy::Direct);
+
+        let file_ids = FileIdGenerator::default();
+        let direct_meta = direct
+            .register_table(&file_ids, &test_definition(1))
+            .await
+            .expect("register direct");
+
+        direct_counters.reset();
+        for _ in 0..10 {
+            let _ = direct
+                .snapshot_latest_with_fallback(direct_meta.table_id, &direct_meta)
+                .await
+                .expect("direct snapshot");
+            let _ = direct
+                .wal_floor(direct_meta.table_id)
+                .await
+                .expect("wal floor");
+        }
+        assert!(
+            direct_counters.lease_puts.load(Ordering::Relaxed) >= 30,
+            "Direct policy must create manifest leases on each read/wal_floor"
+        );
+        assert!(
+            direct_counters.head_loads.load(Ordering::Relaxed) >= 30,
+            "Direct policy must load head.json on each read/wal_floor"
+        );
+
+        let cached_counters = Arc::new(ManifestFsCounters::default());
+        let cached_fs = CountingManifestFs::new(InMemoryFs::new(), Arc::clone(&cached_counters));
+        let cached = init_fs_manifest_with_policy(
+            cached_fs,
+            &root,
+            TokioExecutor::default(),
+            ManifestReadPolicy::SingleWriterCached,
+        )
+        .await
+        .expect("cached manifest");
+        assert_eq!(cached.read_policy(), ManifestReadPolicy::SingleWriterCached);
+
+        let cached_meta = cached
+            .register_table(&file_ids, &test_definition(1))
+            .await
+            .expect("register cached");
+        // Fresh registration pre-populates the initial empty snapshot, so even the first read hits cache.
+        cached_counters.reset();
+        for _ in 0..50 {
+            let snap = cached
+                .snapshot_latest_with_fallback(cached_meta.table_id, &cached_meta)
+                .await
+                .expect("cached snapshot");
+            assert_eq!(snap.head.schema_version, 1);
+            assert!(snap.latest_version.is_none());
+            assert!(
+                cached
+                    .wal_floor(cached_meta.table_id)
+                    .await
+                    .expect("floor")
+                    .is_none()
+            );
+        }
+        assert_eq!(
+            cached_counters.total_ops(),
+            0,
+            "SingleWriterCached must perform zero manifest/lease FS operations on repeated reads"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn single_writer_cached_tracks_edits_cas_conflict_and_schema_evolution() {
+        let base_fs = InMemoryFs::new();
+        let counters = Arc::new(ManifestFsCounters::default());
+        let counting_fs = CountingManifestFs::new(base_fs.clone(), Arc::clone(&counters));
+        let root = FusioPath::default();
+
+        let manifest = init_fs_manifest_with_policy(
+            counting_fs,
+            &root,
+            TokioExecutor::default(),
+            ManifestReadPolicy::SingleWriterCached,
+        )
+        .await
+        .expect("cached manifest");
+        let file_ids = FileIdGenerator::default();
+        let meta_v1 = manifest
+            .register_table(&file_ids, &test_definition(1))
+            .await
+            .expect("register v1");
+        let table = meta_v1.table_id;
+
+        let wal_ref = WalSegmentRef::new(5, file_ids.generate(), 0, 10);
+        let sst_1 = SstEntry::new(
+            SsTableId::new(1),
+            Some(SsTableStats::default()),
+            Some(vec![*wal_ref.file_id()]),
+            FusioPath::from("L0/1.parquet"),
+            None,
+        );
+        let txn1 = manifest
+            .apply_version_edits(
+                table,
+                &[
+                    VersionEdit::AddSsts {
+                        level: 0,
+                        entries: vec![sst_1.clone()],
+                    },
+                    VersionEdit::SetWalSegments {
+                        segments: vec![wal_ref.clone()],
+                    },
+                ],
+            )
+            .await
+            .expect("apply txn1");
+        assert_eq!(txn1, Timestamp::new(1));
+
+        // Reading snapshot + wal_floor after write commit should require zero FS operations.
+        counters.reset();
+        let snap1 = manifest.snapshot_latest(table).await.expect("snap1");
+        assert_eq!(snap1.head.last_manifest_txn, Some(txn1));
+        assert_eq!(
+            snap1.latest_version.as_ref().map(|v| v.ssts()[0].len()),
+            Some(1)
+        );
+        assert_eq!(
+            manifest
+                .wal_floor(table)
+                .await
+                .expect("floor")
+                .as_ref()
+                .map(|w| w.seq()),
+            Some(5)
+        );
+        assert_eq!(counters.total_ops(), 0);
+
+        // Schema evolution via register_table updates schema_version without losing latest_version.
+        let meta_v2 = manifest
+            .register_table(&file_ids, &test_definition(2))
+            .await
+            .expect("evolve to v2");
+        assert_eq!(meta_v2.schema_version, 2);
+        counters.reset();
+        let snap_v2 = manifest
+            .snapshot_latest_with_fallback(table, &meta_v2)
+            .await
+            .expect("snap_v2");
+        assert_eq!(snap_v2.head.schema_version, 2);
+        assert_eq!(snap_v2._table_meta.schema_version, 2);
+        assert_eq!(snap_v2.head.last_manifest_txn, Some(txn1));
+        assert_eq!(
+            snap_v2.latest_version.as_ref().map(|v| v.ssts()[0].len()),
+            Some(1)
+        );
+        assert_eq!(counters.total_ops(), 0);
+
+        // CAS conflict must invalidate the cache, and subsequent read must reload clean state.
+        let sst_2 = SstEntry::new(
+            SsTableId::new(2),
+            Some(SsTableStats::default()),
+            None,
+            FusioPath::from("L0/2.parquet"),
+            None,
+        );
+        let err = manifest
+            .apply_version_edits_cas(
+                table,
+                Some(Timestamp::new(999)),
+                &[VersionEdit::AddSsts {
+                    level: 0,
+                    entries: vec![sst_2.clone()],
+                }],
+            )
+            .await
+            .expect_err("cas mismatch");
+        assert!(matches!(err, ManifestError::CasConflict(_)));
+
+        counters.reset();
+        let reloaded = manifest.snapshot_latest(table).await.expect("reload");
+        assert!(
+            counters.total_ops() > 0,
+            "CAS error must invalidate cache so next read reloads from manifest"
+        );
+        assert_eq!(reloaded.head.last_manifest_txn, Some(txn1));
+        assert_eq!(reloaded.head.schema_version, 2);
+
+        // Subsequent read hits the re-warmed cache with zero I/O.
+        counters.reset();
+        let _ = manifest.snapshot_latest(table).await.expect("re-warmed");
+        assert_eq!(counters.total_ops(), 0);
+
+        // An external writer updating the underlying FS is picked up via refresh_snapshot_with_fallback.
+        let external = init_fs_manifest_with_policy(
+            base_fs,
+            &root,
+            TokioExecutor::default(),
+            ManifestReadPolicy::Direct,
+        )
+        .await
+        .expect("external manifest");
+        let txn2 = external
+            .apply_version_edits(
+                table,
+                &[VersionEdit::AddSsts {
+                    level: 0,
+                    entries: vec![sst_2],
+                }],
+            )
+            .await
+            .expect("external commit");
+        assert_eq!(txn2, Timestamp::new(2));
+
+        // Cached instance still serves txn1 until explicitly refreshed.
+        assert_eq!(
+            manifest
+                .snapshot_latest(table)
+                .await
+                .expect("cached stale")
+                .head
+                .last_manifest_txn,
+            Some(txn1)
+        );
+        let refreshed = manifest
+            .refresh_snapshot_with_fallback(table, &meta_v2)
+            .await
+            .expect("refresh snapshot");
+        assert_eq!(refreshed.head.last_manifest_txn, Some(txn2));
+        assert_eq!(
+            refreshed.latest_version.as_ref().map(|v| v.ssts()[0].len()),
+            Some(2)
+        );
+        // Subsequent read serves txn2 from cache with 0 FS I/O.
+        counters.reset();
+        let cached_after_refresh = manifest.snapshot_latest(table).await.expect("cached v2");
+        assert_eq!(cached_after_refresh.head.last_manifest_txn, Some(txn2));
+        assert_eq!(counters.total_ops(), 0);
+
+        // Stale candidate install must not regress cached txn2 -> txn1.
+        let _ = manifest
+            .cache
+            .install_snapshot(table, Arc::clone(&reloaded));
+        assert_eq!(
+            manifest
+                .snapshot_latest(table)
+                .await
+                .expect("monotonic check")
+                .head
+                .last_manifest_txn,
+            Some(txn2)
+        );
     }
 }
